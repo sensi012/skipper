@@ -2,7 +2,7 @@ class Skipper < Formula
   desc "Intent-first developer platform CLI for Docker and Kubernetes"
   homepage "https://github.com/sensi012/skipper"
   version "0.1.1"
-  license "MIT"
+  license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?

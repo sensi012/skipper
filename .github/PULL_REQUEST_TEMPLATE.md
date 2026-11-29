@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- Describe what this PR changes and why. Link the related issue if applicable. -->
+<!-- Describe what this PR changes and why. Use a Conventional Commit PR title (e.g., feat(cli): ..., fix(runtime): ..., docs: ...). See CONTRIBUTING.md and CODE_OF_CONDUCT.md. -->
 
 Closes #
 

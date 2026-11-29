@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Questions & Community Discussions
+    url: https://github.com/sensi012/skipper/discussions
+    about: Ask usage questions, share ideas, or discuss designs before opening an issue.
   - name: Report a Security Vulnerability
     url: https://github.com/sensi012/skipper/security/advisories/new
     about: Please report security vulnerabilities privately rather than opening a public issue.

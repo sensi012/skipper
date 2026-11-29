@@ -1,0 +1,28 @@
+name: Documentation
+description: Report missing, unclear, or outdated documentation in README or docs/
+title: "[Docs]: "
+labels:
+  - documentation
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Document or section
+      description: Which file or section needs improvement? (e.g., `README.md`, `docs/cli-reference.md`, `CONTRIBUTING.md`)
+      placeholder: docs/cli-reference.md
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What is missing, unclear, or outdated?
+      description: Describe the documentation gap or inaccuracy you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested improvement (optional)
+      description: Share proposed wording, examples, or links if you have them.
+    validations:
+      required: false

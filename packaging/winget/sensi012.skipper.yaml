@@ -7,7 +7,7 @@ PublisherUrl: https://github.com/sensi012/skipper
 PublisherSupportUrl: https://github.com/sensi012/skipper/issues
 PackageName: Skipper
 PackageUrl: https://github.com/sensi012/skipper
-License: MIT
+License: Apache-2.0
 LicenseUrl: https://github.com/sensi012/skipper/blob/main/LICENSE
 ShortDescription: Intent-first developer platform CLI for Docker and Kubernetes
 Tags:
