@@ -98,6 +98,16 @@ Every push to `main` runs automated Linux CI ([`.github/workflows/ci.yaml`](.git
 - **[RFCs](docs/rfcs/001-skipper-intent-specification.md)** — [001 Intent Spec](docs/rfcs/001-skipper-intent-specification.md) · [002 Operational Memory](docs/rfcs/002-operational-memory-models.md) · [003 Storage Protocol](docs/rfcs/003-storage-protocol-architecture.md)
 - **[Contributing Guidelines](CONTRIBUTING.md)** — Setup, pre-PR checks, and conventions
 
+---
+
+## For Contributors
+
+Contributions are welcome! Check our [Contributing Guidelines](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), and [Governance](GOVERNANCE.md) before getting started:
+
+- **Starter tasks:** [`good first issue`](https://github.com/sensi012/skipper/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/sensi012/skipper/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- **Questions & proposals:** [GitHub Discussions](https://github.com/sensi012/skipper/discussions)
+- **Security reports:** See [Security Policy](SECURITY.md) for Private Vulnerability Reporting
+
 ## License
 
 Distributed under the [Apache 2.0 License](LICENSE).

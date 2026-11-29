@@ -41,7 +41,7 @@
 ---
 
 ## 4. Execution Roadmap Reference
-Refer directly to [README.md](file:///c:/Users/hp/personal/container/README.md) for current phase status and checklist.
+Refer directly to [README.md](README.md) for current phase status and checklist.
 - Phase 0: System Architecture & RFC Specifications (Completed)
 - Phase 1: Unified CLI Engine & Dual-Target Runtime Adapter (Completed)
 - Phase 2: Autonomous Buildpacks & Production Manifest Generation (Completed)
