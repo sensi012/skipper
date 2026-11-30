@@ -14,6 +14,7 @@ import (
 // ComposeUpOptions configures a `docker compose up` invocation.
 type ComposeUpOptions struct {
 	File     string
+	Files    []string
 	Services []string
 	Build    bool
 	Detach   bool
@@ -22,8 +23,18 @@ type ComposeUpOptions struct {
 // ComposeDownOptions configures a `docker compose down` invocation.
 type ComposeDownOptions struct {
 	File          string
+	Files         []string
 	RemoveVolumes bool
 	RemoveOrphans bool
+}
+
+// ComposeLogsOptions configures a `docker compose logs` invocation.
+type ComposeLogsOptions struct {
+	File      string
+	Files     []string
+	Services  []string
+	TailLines int64
+	Follow    bool
 }
 
 // ComposeServiceStatus represents the normalized status of a single Compose service container.
@@ -96,9 +107,37 @@ func validateComposeServices(services []string) ([]string, error) {
 	return cleaned, nil
 }
 
+func resolveComposeFiles(single string, many []string) ([]string, error) {
+	raw := many
+	if len(raw) == 0 && strings.TrimSpace(single) != "" {
+		raw = []string{single}
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("compose file path is required")
+	}
+	cleaned := make([]string, 0, len(raw))
+	for _, f := range raw {
+		c, err := validateComposeFile(f)
+		if err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, c)
+	}
+	return cleaned, nil
+}
+
+func composeBaseArgs(files []string) []string {
+	args := make([]string, 0, 1+2*len(files))
+	args = append(args, "compose")
+	for _, f := range files {
+		args = append(args, "-f", f)
+	}
+	return args
+}
+
 // BuildComposeUpArgs validates options and constructs the `docker compose up` argument list.
 func BuildComposeUpArgs(opts ComposeUpOptions) ([]string, error) {
-	file, err := validateComposeFile(opts.File)
+	files, err := resolveComposeFiles(opts.File, opts.Files)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +145,7 @@ func BuildComposeUpArgs(opts ComposeUpOptions) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"compose", "-f", file, "up"}
+	args := append(composeBaseArgs(files), "up")
 	if opts.Detach {
 		args = append(args, "-d")
 	}
@@ -117,7 +156,7 @@ func BuildComposeUpArgs(opts ComposeUpOptions) ([]string, error) {
 	return args, nil
 }
 
-// Up launches services defined in the Compose file via `docker compose -f <file> up`.
+// Up launches services defined in the Compose file(s) via `docker compose -f ... up`.
 func (r *ComposeRunner) Up(ctx context.Context, opts ComposeUpOptions, out, errOut io.Writer) error {
 	args, err := BuildComposeUpArgs(opts)
 	if err != nil {
@@ -141,11 +180,11 @@ func (r *ComposeRunner) Up(ctx context.Context, opts ComposeUpOptions, out, errO
 
 // BuildComposeDownArgs validates options and constructs the `docker compose down` argument list.
 func BuildComposeDownArgs(opts ComposeDownOptions) ([]string, error) {
-	file, err := validateComposeFile(opts.File)
+	files, err := resolveComposeFiles(opts.File, opts.Files)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"compose", "-f", file, "down"}
+	args := append(composeBaseArgs(files), "down")
 	if opts.RemoveVolumes {
 		args = append(args, "-v")
 	}
@@ -155,7 +194,7 @@ func BuildComposeDownArgs(opts ComposeDownOptions) ([]string, error) {
 	return args, nil
 }
 
-// Down stops and removes Compose resources via `docker compose -f <file> down`.
+// Down stops and removes Compose resources via `docker compose -f ... down`.
 func (r *ComposeRunner) Down(ctx context.Context, opts ComposeDownOptions, out, errOut io.Writer) error {
 	args, err := BuildComposeDownArgs(opts)
 	if err != nil {
@@ -173,6 +212,49 @@ func (r *ComposeRunner) Down(ctx context.Context, opts ComposeDownOptions, out, 
 	cmd.Stderr = errOut
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("docker compose down failed: %w", err)
+	}
+	return nil
+}
+
+// BuildComposeLogsArgs validates options and constructs the `docker compose logs` argument list.
+func BuildComposeLogsArgs(opts ComposeLogsOptions) ([]string, error) {
+	files, err := resolveComposeFiles(opts.File, opts.Files)
+	if err != nil {
+		return nil, err
+	}
+	services, err := validateComposeServices(opts.Services)
+	if err != nil {
+		return nil, err
+	}
+	args := append(composeBaseArgs(files), "logs")
+	if opts.TailLines > 0 {
+		args = append(args, "--tail", fmt.Sprintf("%d", opts.TailLines))
+	}
+	if opts.Follow {
+		args = append(args, "-f")
+	}
+	args = append(args, services...)
+	return args, nil
+}
+
+// Logs streams Compose service logs via `docker compose -f ... logs`.
+func (r *ComposeRunner) Logs(ctx context.Context, opts ComposeLogsOptions, out, errOut io.Writer) error {
+	args, err := BuildComposeLogsArgs(opts)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
+	cmd := r.command(ctx, "docker", args...)
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("docker compose logs failed: %w", err)
 	}
 	return nil
 }
@@ -198,7 +280,12 @@ type rawComposePSItem struct {
 // Status queries container status via `docker compose -f <file> ps -a --format json`
 // and parses both Compose v2.21+ NDJSON and legacy JSON array formats.
 func (r *ComposeRunner) Status(ctx context.Context, file string, services []string) ([]ComposeServiceStatus, error) {
-	cleanFile, err := validateComposeFile(file)
+	return r.StatusWithFiles(ctx, []string{file}, services)
+}
+
+// StatusWithFiles queries container status across one or more Compose files.
+func (r *ComposeRunner) StatusWithFiles(ctx context.Context, files []string, services []string) ([]ComposeServiceStatus, error) {
+	cleanFiles, err := resolveComposeFiles("", files)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +294,7 @@ func (r *ComposeRunner) Status(ctx context.Context, file string, services []stri
 		return nil, err
 	}
 
-	args := []string{"compose", "-f", cleanFile, "ps", "-a", "--format", "json"}
+	args := append(composeBaseArgs(cleanFiles), "ps", "-a", "--format", "json")
 	args = append(args, cleanServices...)
 
 	cmd := r.command(ctx, "docker", args...)
@@ -227,6 +314,117 @@ func (r *ComposeRunner) Status(ctx context.Context, file string, services []stri
 	}
 
 	return parseComposePSJSON(stdoutBuf.String())
+}
+
+type composeInspectHealthLog struct {
+	ExitCode int    `json:"ExitCode"`
+	Output   string `json:"Output"`
+}
+
+type composeInspectEntry struct {
+	State struct {
+		Status    string `json:"Status"`
+		Running   bool   `json:"Running"`
+		ExitCode  int    `json:"ExitCode"`
+		OOMKilled bool   `json:"OOMKilled"`
+		Error     string `json:"Error"`
+		Health    *struct {
+			Status        string                    `json:"Status"`
+			FailingStreak int                       `json:"FailingStreak"`
+			Log           []composeInspectHealthLog `json:"Log"`
+		} `json:"Health"`
+	} `json:"State"`
+}
+
+// FormatFailureSummary inspects unhealthy or failed Compose containers after a failed `up`
+// and returns a concise human-readable diagnostic summary with probe output and hints.
+func (r *ComposeRunner) FormatFailureSummary(ctx context.Context, files []string, services []string) string {
+	statuses, err := r.StatusWithFiles(ctx, files, services)
+	if err != nil || len(statuses) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	var primaryHintTarget string
+	for _, st := range statuses {
+		state := strings.ToLower(strings.TrimSpace(st.State))
+		health := strings.ToLower(strings.TrimSpace(st.Health))
+		isFailing := health == "unhealthy" || state == "exited" || state == "dead" || state == "restarting"
+		if !isFailing || strings.TrimSpace(st.Name) == "" {
+			continue
+		}
+
+		label := st.Service
+		if label == "" {
+			label = st.Name
+		}
+		if primaryHintTarget == "" {
+			primaryHintTarget = label
+		}
+
+		var entries []composeInspectEntry
+		if out, err := r.command(ctx, "docker", "inspect", st.Name).CombinedOutput(); err == nil {
+			_ = json.Unmarshal(out, &entries)
+		}
+
+		if b.Len() == 0 {
+			b.WriteString("==> Startup failure details:\n")
+		}
+
+		if len(entries) > 0 {
+			cs := entries[0].State
+			if cs.Health != nil && strings.EqualFold(cs.Health.Status, "unhealthy") {
+				lastExit := 0
+				lastOut := ""
+				if len(cs.Health.Log) > 0 {
+					last := cs.Health.Log[len(cs.Health.Log)-1]
+					lastExit = last.ExitCode
+					lastOut = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(last.Output, "\r\n", "\n"), "\n", " | "))
+					if len(lastOut) > 240 {
+						lastOut = lastOut[:237] + "..."
+					}
+				}
+				fmt.Fprintf(&b, "  - %s (%s): state=%s, health=unhealthy (failing streak: %d, exit code: %d)\n",
+					label, st.Name, cs.Status, cs.Health.FailingStreak, lastExit)
+				if lastOut != "" {
+					fmt.Fprintf(&b, "    Last healthcheck output: %s\n", lastOut)
+				}
+				if cs.Running && strings.Contains(strings.ToLower(lastOut), "connection refused") {
+					b.WriteString("    Hint: Container is running while healthcheck got 'Connection refused' — check port or IPv4 (127.0.0.1) vs IPv6 (localhost -> ::1) listener binding.\n")
+				}
+				continue
+			}
+
+			fmt.Fprintf(&b, "  - %s (%s): state=%s, exitCode=%d", label, st.Name, cs.Status, cs.ExitCode)
+			if cs.OOMKilled {
+				b.WriteString(" (OOMKilled)")
+			}
+			b.WriteByte('\n')
+			if strings.TrimSpace(cs.Error) != "" {
+				fmt.Fprintf(&b, "    Error: %s\n", strings.TrimSpace(cs.Error))
+			}
+			if (state == "exited" || state == "dead") && cs.ExitCode != 0 {
+				if logOut, err := r.command(ctx, "docker", "logs", "--tail", "10", st.Name).CombinedOutput(); err == nil {
+					tail := strings.TrimSpace(string(logOut))
+					if tail != "" {
+						lines := strings.Split(strings.ReplaceAll(tail, "\r\n", "\n"), "\n")
+						if len(lines) > 5 {
+							lines = lines[len(lines)-5:]
+						}
+						fmt.Fprintf(&b, "    Recent logs: %s\n", strings.Join(lines, " | "))
+					}
+				}
+			}
+			continue
+		}
+
+		fmt.Fprintf(&b, "  - %s (%s): state=%s, status=%s\n", label, st.Name, st.State, st.Status)
+	}
+
+	if b.Len() > 0 && primaryHintTarget != "" {
+		fmt.Fprintf(&b, "  Run 'skipper diagnose %s' for full root-cause analysis.\n", primaryHintTarget)
+	}
+	return b.String()
 }
 
 func parseComposePSJSON(raw string) ([]ComposeServiceStatus, error) {

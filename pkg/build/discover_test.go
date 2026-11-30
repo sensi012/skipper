@@ -209,3 +209,21 @@ func TestBuild_TargetAbsDockerfileAndUnknownHint(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverServicesOrRootAndExposePort(t *testing.T) {
+	leaf := t.TempDir()
+	_ = os.WriteFile(filepath.Join(leaf, "Dockerfile"), []byte("FROM nginx:alpine\nEXPOSE 8081/tcp\n"), 0644)
+	_ = os.WriteFile(filepath.Join(leaf, "package.json"), []byte(`{"name":"api"}`), 0644)
+
+	builder := NewCNBBuilder()
+	svcs, isRoot, err := builder.DiscoverServicesOrRoot(context.Background(), leaf, 2)
+	if err != nil {
+		t.Fatalf("DiscoverServicesOrRoot failed: %v", err)
+	}
+	if !isRoot || len(svcs) != 1 {
+		t.Fatalf("expected root fallback with 1 service, got isRoot=%v svcs=%+v", isRoot, svcs)
+	}
+	if port := DetectExposedPort(leaf, ""); port != 8081 {
+		t.Errorf("expected EXPOSE port 8081, got %d", port)
+	}
+}

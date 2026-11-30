@@ -172,7 +172,11 @@ func buildDockerRunArgsWithDeps(spec *config.AppSpec, networkName string, extraE
 	}
 
 	for _, ep := range spec.Endpoints {
-		mapping := fmt.Sprintf("%d:%d", ep.Port, ep.Port)
+		hostPort := ep.HostPort
+		if hostPort <= 0 {
+			hostPort = ep.Port
+		}
+		mapping := fmt.Sprintf("%d:%d", hostPort, ep.Port)
 		if strings.EqualFold(ep.Protocol, "UDP") {
 			mapping += "/udp"
 		}

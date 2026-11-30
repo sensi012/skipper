@@ -133,11 +133,13 @@ Starts a single-service workload (`-r docker` or `-r kubernetes`) or a multi-ser
 
 **Flags:**
 - `-i`, `--image <image:tag>` — Override target OCI image tag for single-service runs
-- `--compose <path>` — Path to a Docker Compose file for multi-service startup
-- `--service <name[,name...]>` — Filter to specific Compose service(s) (repeatable or comma-separated; validated against the Compose project)
-- `--build` — Rebuild Compose service images before starting (`docker compose up -d --build`)
+- `--compose <path>` — Path(s) to Docker Compose file(s) for multi-service startup (repeatable; when omitted, auto-detects `COMPOSE_FILE` or base + `docker-compose.override.yml` / `compose.override.yaml`)
+- `--service <name[,name...]>` — Filter to specific Compose or discovered service(s) (repeatable or comma-separated)
+- `--build` — Rebuild images before starting containers in Compose or `--discover` mode
+- `--discover` — Discover and start standalone services (depth `1..2`, falling back to depth `0`) on a shared `<project>-net` Docker network
 - `--dry-run` — Preview containers, networks, volumes, or Kubernetes manifests that would be created without executing
-- Supports global `--format json` (routes progress to stderr; Compose mode emits `{"mode":"compose","project":"...","file":"...","services":[...]}`)
+- Supports global `--format json` (routes progress to stderr; Compose mode emits `{"mode":"compose","project":"...","file":"...","files":[...],"services":[...]}`)
+- On Compose startup failure, automatically inspects unhealthy or failed containers and prints the failing healthcheck output and remediation hints to `stderr`.
 
 ```bash
 # Single-service launch
@@ -167,10 +169,12 @@ Stops and removes a single-service workload (`skipper down [name]`, running `doc
 3. No `skipper.yaml` + `-r docker` + local Compose file: Automatic Compose mode.
 
 **Flags:**
-- `--compose <path>` — Path to a Docker Compose file for multi-service teardown
+- `--compose <path>` — Path(s) to Docker Compose file(s) for multi-service teardown (repeatable)
+- `--service <name[,name...]>` — Filter service(s) in `--discover` mode
+- `--discover` — Stop discovered standalone services and shared `<project>-net` Docker network
 - `-v`, `--volumes` — Remove named volumes declared in the Compose file (`docker compose down -v --remove-orphans`)
 - `--dry-run` — Preview exact containers, networks, and volumes (including preserved vs deleted volumes) that would be stopped or removed without executing
-- Supports global `--format json` (Compose mode emits `{"mode":"compose","project":"...","file":"...","status":"STOPPED","volumesRemoved":<bool>}`; `--dry-run` adds `"dryRun": true` and resource lists)
+- Supports global `--format json` (Compose mode emits `{"mode":"compose","project":"...","file":"...","files":[...],"status":"STOPPED","volumesRemoved":<bool>}`; `--dry-run` adds `"dryRun": true` and resource lists)
 
 ```bash
 # Single-service stop (or preview first)
@@ -188,9 +192,10 @@ $ skipper down --compose docker-compose.yml --volumes --format json
 Inspects live execution state and replica counts for a single workload (`skipper status [name]`) or prints a multi-service status table (`SERVICE`, `STATE`, `IMAGE`, `PORTS`, `STATUS`) for a Docker Compose project.
 
 **Flags:**
-- `--compose <path>` — Path to a Docker Compose file
-- `--service <name[,name...]>` — Filter status output to specific Compose service(s) (repeatable or comma-separated)
-- Supports global `--format json` (Compose mode emits `{"mode":"compose","project":"...","file":"...","services":[...]}` with a non-nil array)
+- `--compose <path>` — Path(s) to Docker Compose file(s) (repeatable)
+- `--service <name[,name...]>` — Filter status output to specific Compose or discovered service(s) (repeatable or comma-separated)
+- `--discover` — Inspect status of discovered standalone services
+- Supports global `--format json` (Compose mode emits `{"mode":"compose","project":"...","file":"...","files":[...],"services":[...]}` with a non-nil array)
 
 ```bash
 # Single-service status
@@ -207,15 +212,17 @@ $ skipper status --compose docker-compose.yml --service backend --format json
 ```
 
 ### `skipper logs`
-Streams container stdout/stderr from a local Docker container or Kubernetes pod (`skipper logs [name]`).
+Streams container stdout/stderr from a local Docker container, Docker Compose service, or Kubernetes pod (`skipper logs [name]`). Auto-detects Compose files when no `skipper.yaml` is present and resolves Compose service names directly.
 
 **Flags:**
+- `--compose <path>` — Path(s) to Docker Compose file(s) to resolve service logs (repeatable)
 - `--follow` — Stream live logs continuously (default: `false`; note: no `-f` shorthand since `-f` is reserved for global `--format`)
 - `-t`, `--tail <int>` — Number of recent log lines to display (default: `50`)
 
 ```bash
 $ skipper logs
-$ skipper logs payment-api --follow --tail 100
+$ skipper logs frontend --tail 20
+$ skipper logs --compose docker-compose.yml frontend --follow
 ```
 
 ---
@@ -451,13 +458,18 @@ $ skipper observe payment-api --prometheus-url http://prometheus.monitoring:9090
 ```
 
 ### `skipper diagnose`
-Executes the deterministic 8-detector rule matrix against live container logs and operational memory context (detects OOM kills, CrashLoopBackOff, probe failures, network drops, etc.). Supports `--format json` (strict JSON array on stdout with zero banner output).
-```bash
-$ skipper diagnose payment-api
-==> Evaluating deterministic diagnostic matrix & operational context on 'payment-api'...
-[DIAGNOSIS COMPLETE: 0 ANOMALIES DETECTED] Workload appears healthy.
+Inspects live Docker container state/health (`.State`, `.State.Health`, failing streak, probe output, and IPv4/IPv6 binding hints) or Kubernetes deployment logs, then evaluates the deterministic diagnostic matrix and operational memory context. Fails non-zero if the target container/workload does not exist. Auto-detects Compose projects and resolves Compose service names to containers.
 
-$ skipper diagnose payment-api -f json
+**Flags:**
+- `--compose <path>` — Path(s) to Docker Compose file(s) (repeatable; when no `[name]` is passed, diagnoses all containers in the Compose project)
+- `--service <name[,name...]>` — Diagnose only specified Compose service(s)
+- `--fail-on-findings` — Exit non-zero if one or more anomalies are detected (useful in CI pipelines)
+- Supports `--format json` (strict JSON array on stdout with zero banner output)
+
+```bash
+$ skipper diagnose frontend
+$ skipper diagnose --compose docker-compose.yml --format json
+$ skipper diagnose frontend --fail-on-findings
 ```
 
 ### `skipper debug`

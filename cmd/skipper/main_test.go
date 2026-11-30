@@ -1711,6 +1711,27 @@ func TestScanInitDiagnoseTimeTravelCmds(t *testing.T) {
 			t.Fatalf("expected workload name required error, got: %v", err)
 		}
 
+		origDiag := newContextGroundedEngine
+		newContextGroundedEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+			eng := diagnostics.NewContextGroundedEngine(ledger)
+			eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				stdout := `[{"Name":"/demo-app","State":{"Status":"running","Running":true}}]`
+				if len(args) > 0 && args[0] == "logs" {
+					stdout = "server started\n"
+				}
+				cs := append([]string{"-test.run=TestComposeHelperProcess", "--", name}, args...)
+				cmd := exec.CommandContext(ctx, os.Args[0], cs...)
+				cmd.Env = append(os.Environ(),
+					"GO_WANT_COMPOSE_HELPER=1",
+					"COMPOSE_HELPER_STDOUT="+stdout,
+					"COMPOSE_HELPER_EXIT=0",
+				)
+				return cmd
+			})
+			return eng
+		}
+		t.Cleanup(func() { newContextGroundedEngine = origDiag })
+
 		resetGlobals(t)
 		out, _, err := executeCLI(t, "diagnose", "demo-app", "--format", "json")
 		if err != nil {
@@ -2089,8 +2110,8 @@ func TestComposeLifecycleCmds(t *testing.T) {
 		for _, sub := range []string{"up", "status"} {
 			resetGlobals(t)
 			_, _, err := executeCLI(t, sub, "--service", "backend")
-			if err == nil || !strings.Contains(err.Error(), "--service requires compose mode") {
-				t.Fatalf("expected --service requires compose mode for %s with skipper.yaml, got: %v", sub, err)
+			if err == nil || !strings.Contains(err.Error(), "--service requires compose or discover mode") {
+				t.Fatalf("expected --service requires compose or discover mode for %s with skipper.yaml, got: %v", sub, err)
 			}
 		}
 
@@ -2341,6 +2362,225 @@ networks:
 		out, _, err = executeCLI(t, "local", "destroy", "--name", "preview-dev", "--dry-run")
 		if err != nil || !strings.Contains(out, "cluster/preview-dev") || !strings.Contains(out, "No cluster was deleted") {
 			t.Fatalf("local destroy --dry-run failed: err=%v out=%s", err, out)
+		}
+	})
+}
+
+func withFakeDiagEngine(t *testing.T, handler func(name string, args []string) composeExecStub) {
+	t.Helper()
+	orig := newContextGroundedEngine
+	newContextGroundedEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+		eng := diagnostics.NewContextGroundedEngine(ledger)
+		eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			res := handler(name, args)
+			cs := append([]string{"-test.run=TestComposeHelperProcess", "--", name}, args...)
+			cmd := exec.CommandContext(ctx, os.Args[0], cs...)
+			cmd.Env = append(os.Environ(),
+				"GO_WANT_COMPOSE_HELPER=1",
+				"COMPOSE_HELPER_STDOUT="+res.stdout,
+				"COMPOSE_HELPER_STDERR="+res.stderr,
+				fmt.Sprintf("COMPOSE_HELPER_EXIT=%d", res.exitCode),
+			)
+			return cmd
+		})
+		return eng
+	}
+	t.Cleanup(func() { newContextGroundedEngine = orig })
+}
+
+func TestCLIDogfoodRegressions(t *testing.T) {
+	t.Run("BUG-1 and BUG-2: diagnose detects unhealthy container, supports --fail-on-findings, and errors on missing container", func(t *testing.T) {
+		resetGlobals(t)
+		chdirTemp(t)
+
+		unhealthyInspect := `[{"Name":"/whistech-platform-frontend-1","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":4,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host: Connection refused\n"}]}}}]`
+		withFakeDiagEngine(t, func(name string, args []string) composeExecStub {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "whistech-platform-frontend-1" {
+				return composeExecStub{stdout: unhealthyInspect, exitCode: 0}
+			}
+			if len(args) >= 2 && args[0] == "inspect" {
+				return composeExecStub{stderr: "Error: No such object: " + args[1] + "\n", exitCode: 1}
+			}
+			return composeExecStub{stdout: "nginx running\n", exitCode: 0}
+		})
+
+		// Unhealthy container in JSON mode
+		out, _, err := executeCLI(t, "diagnose", "whistech-platform-frontend-1", "--format", "json")
+		if err != nil {
+			t.Fatalf("diagnose unhealthy failed: %v", err)
+		}
+		var findings []diagnostics.DiagnosticFinding
+		if err := json.Unmarshal([]byte(out), &findings); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, out)
+		}
+		if len(findings) == 0 || findings[0].DetectorName != "ContainerHealthDetector" {
+			t.Fatalf("expected ContainerHealthDetector finding, got %+v", findings)
+		}
+
+		// --fail-on-findings returns non-zero while still emitting pure JSON
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "diagnose", "whistech-platform-frontend-1", "--format", "json", "--fail-on-findings")
+		if err == nil {
+			t.Fatal("expected non-zero error with --fail-on-findings")
+		}
+		if err := json.Unmarshal([]byte(out), &findings); err != nil || len(findings) == 0 {
+			t.Fatalf("expected valid JSON findings even with --fail-on-findings, got err=%v out=%s", err, out)
+		}
+
+		// Non-existent container returns error (never "0 ANOMALIES DETECTED")
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "diagnose", "does-not-exist")
+		if err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected not found error, got err=%v out=%s", err, out)
+		}
+		if strings.Contains(out, "0 ANOMALIES DETECTED") {
+			t.Errorf("must not print healthy message on missing container:\n%s", out)
+		}
+	})
+
+	t.Run("BUG-3: build and build --discover succeed at depth 0 inside standalone service dir", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM node:20-alpine\nEXPOSE 3000\n"), 0644)
+		_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"api"}`), 0644)
+
+		out, _, err := executeCLI(t, "build", "--dry-run")
+		if err != nil {
+			t.Fatalf("depth-0 build --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "Strategy: dockerfile") {
+			t.Errorf("expected dockerfile strategy in depth-0 build output:\n%s", out)
+		}
+
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "build", "--discover", "--dry-run")
+		if err != nil {
+			t.Fatalf("depth-0 build --discover --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "dockerfile") || !strings.Contains(out, "skipper up --discover") {
+			t.Errorf("unexpected depth-0 discover output:\n%s", out)
+		}
+	})
+
+	t.Run("BUG-4, BUG-5, BUG-6: multi-file --compose, override auto-merge, compose logs/diagnose, and up failure details", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		baseYAML := `name: whistech-platform
+services:
+  db:
+    image: postgres:16.3-alpine3.20
+  frontend:
+    build: ./services/frontend
+  nginx:
+    image: nginx:1.27.0-alpine3.19
+networks:
+  backend:
+`
+		overrideYAML := `services:
+  db:
+    ports:
+      - "5432:5432"
+  frontend:
+    ports:
+      - "5173:5173"
+`
+		_ = os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(baseYAML), 0644)
+		_ = os.WriteFile(filepath.Join(dir, "docker-compose.override.yml"), []byte(overrideYAML), 0644)
+
+		// Repeatable --compose merges base + override without dropping base
+		out, _, err := executeCLI(t, "up", "--compose", "docker-compose.yml", "--compose", "docker-compose.override.yml", "--dry-run")
+		if err != nil {
+			t.Fatalf("multi-file compose up --dry-run failed: %v", err)
+		}
+		for _, want := range []string{"nginx", "postgres:16.3-alpine3.20", "whistech-platform_backend", "-f docker-compose.yml -f docker-compose.override.yml"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected %q in multi-file compose dry-run output:\n%s", want, out)
+			}
+		}
+
+		// Auto-detect merges base + override automatically
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "up", "--dry-run")
+		if err != nil {
+			t.Fatalf("auto-detected compose up --dry-run failed: %v", err)
+		}
+		if !strings.Contains(out, "-f docker-compose.yml -f docker-compose.override.yml") {
+			t.Errorf("expected auto-merged override file in command:\n%s", out)
+		}
+
+		// Compose logs resolves service name
+		var calls [][]string
+		psJSON := `[{"Name":"whistech-platform-frontend-1","Service":"frontend","Image":"whistech-platform-frontend","State":"running","Status":"Up 2 minutes (unhealthy)","Health":"unhealthy"}]`
+		unhealthyInspect := `[{"Name":"/whistech-platform-frontend-1","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host: Connection refused\n"}]}}}]`
+		withFakeComposeRunner(t, func(name string, args []string) composeExecStub {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, " logs "):
+				return composeExecStub{stdout: "frontend log line\n", exitCode: 0}
+			case strings.Contains(joined, " ps "):
+				return composeExecStub{stdout: psJSON, exitCode: 0}
+			case len(args) > 0 && args[0] == "inspect":
+				return composeExecStub{stdout: unhealthyInspect, exitCode: 0}
+			case strings.Contains(joined, " up "):
+				return composeExecStub{stderr: "dependency failed to start: container whistech-platform-frontend-1 is unhealthy\n", exitCode: 1}
+			default:
+				return composeExecStub{exitCode: 0}
+			}
+		}, &calls)
+
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "logs", "--compose", "docker-compose.yml", "frontend", "--tail", "10")
+		if err != nil || !strings.Contains(out, "frontend log line") {
+			t.Fatalf("compose logs failed: err=%v out=%s", err, out)
+		}
+
+		// Compose diagnose resolves service name -> container name
+		withFakeDiagEngine(t, func(name string, args []string) composeExecStub {
+			if len(args) >= 2 && args[0] == "inspect" && args[1] == "whistech-platform-frontend-1" {
+				return composeExecStub{stdout: unhealthyInspect, exitCode: 0}
+			}
+			return composeExecStub{stdout: "nginx running\n", exitCode: 0}
+		})
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "diagnose", "--compose", "docker-compose.yml", "frontend", "--format", "json")
+		if err != nil || !strings.Contains(out, "ContainerHealthDetector") {
+			t.Fatalf("compose diagnose failed: err=%v out=%s", err, out)
+		}
+
+		// BUG-6: failed compose up prints healthcheck failure summary to stderr
+		resetGlobals(t)
+		_, stderr, err := executeCLI(t, "up", "--compose", "docker-compose.yml")
+		if err == nil {
+			t.Fatal("expected compose up failure")
+		}
+		if !strings.Contains(stderr, "Startup failure details") || !strings.Contains(stderr, "Connection refused") {
+			t.Errorf("expected startup failure details on stderr, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("BUG-7: up --discover --dry-run and down --discover --dry-run work symmetrically", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		_ = os.MkdirAll(filepath.Join(dir, "services", "api"), 0755)
+		_ = os.MkdirAll(filepath.Join(dir, "services", "frontend"), 0755)
+		_ = os.WriteFile(filepath.Join(dir, "services", "api", "Dockerfile"), []byte("FROM node:20-alpine\nEXPOSE 8080\n"), 0644)
+		_ = os.WriteFile(filepath.Join(dir, "services", "frontend", "Dockerfile"), []byte("FROM nginx:alpine\nEXPOSE 8080\n"), 0644)
+
+		out, _, err := executeCLI(t, "up", "--discover", "--dry-run")
+		if err != nil {
+			t.Fatalf("up --discover --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "services-api") || !strings.Contains(out, "services-frontend") || !strings.Contains(out, "8080->8080") || !strings.Contains(out, "8081->8080") {
+			t.Errorf("expected both discovered services with non-colliding host ports:\n%s", out)
+		}
+
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "down", "--discover", "--dry-run")
+		if err != nil {
+			t.Fatalf("down --discover --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "services-api") || !strings.Contains(out, "services-frontend") {
+			t.Errorf("expected both discovered services in down --discover --dry-run:\n%s", out)
 		}
 	})
 }
