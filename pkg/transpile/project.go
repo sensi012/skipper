@@ -23,6 +23,7 @@ type ComposeProject struct {
 	Name     string
 	Dir      string
 	File     string
+	Files    []string
 	Services []ProjectService
 	Volumes  []ComposeResourcePlan
 	Networks []ComposeResourcePlan
@@ -49,37 +50,137 @@ var composeCandidates = []string{
 	"docker-compose.yml",
 }
 
-// FindComposeFile locates a standard Docker Compose file in dir in priority order.
-func FindComposeFile(dir string) (string, error) {
+var composeOverrideOrder = []string{
+	"compose.override.yaml",
+	"compose.override.yml",
+	"docker-compose.override.yaml",
+	"docker-compose.override.yml",
+}
+
+var dockerComposeOverrideOrder = []string{
+	"docker-compose.override.yaml",
+	"docker-compose.override.yml",
+	"compose.override.yaml",
+	"compose.override.yml",
+}
+
+// FindComposeFiles locates Docker Compose file(s) in dir following Docker Compose conventions:
+//  1. If COMPOSE_FILE is set, splits on COMPOSE_PATH_SEPARATOR (default os.PathListSeparator).
+//  2. Otherwise finds the primary Compose file and appends a matching override file if present.
+func FindComposeFiles(dir string) ([]string, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = "."
 	}
+	if envFiles := strings.TrimSpace(os.Getenv("COMPOSE_FILE")); envFiles != "" {
+		sep := os.Getenv("COMPOSE_PATH_SEPARATOR")
+		if sep == "" {
+			sep = string(os.PathListSeparator)
+		}
+		var resolved []string
+		for _, part := range strings.Split(envFiles, sep) {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			candidate := p
+			if !filepath.IsAbs(p) && dir != "." {
+				if _, err := os.Stat(candidate); err != nil {
+					candidate = filepath.Join(dir, p)
+				}
+			}
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				return nil, fmt.Errorf("COMPOSE_FILE entry %q not found", p)
+			}
+			resolved = append(resolved, candidate)
+		}
+		if len(resolved) > 0 {
+			return resolved, nil
+		}
+	}
+
+	var primary string
+	var primaryName string
 	for _, name := range composeCandidates {
 		candidate := filepath.Join(dir, name)
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate, nil
+			primary = candidate
+			primaryName = name
+			break
 		}
 	}
-	return "", fmt.Errorf("no compose file found in %q (checked %s)", dir, strings.Join(composeCandidates, ", "))
+	if primary == "" {
+		return nil, fmt.Errorf("no compose file found in %q (checked %s)", dir, strings.Join(composeCandidates, ", "))
+	}
+
+	files := []string{primary}
+	overrides := composeOverrideOrder
+	if strings.HasPrefix(primaryName, "docker-compose.") {
+		overrides = dockerComposeOverrideOrder
+	}
+	for _, ov := range overrides {
+		candidate := filepath.Join(dir, ov)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			files = append(files, candidate)
+			break
+		}
+	}
+	return files, nil
 }
 
-// LoadComposeProject parses a Compose file, loads .env variables, interpolates fields,
+// FindComposeFile locates the primary standard Docker Compose file in dir in priority order.
+func FindComposeFile(dir string) (string, error) {
+	files, err := FindComposeFiles(dir)
+	if err != nil {
+		return "", err
+	}
+	return files[0], nil
+}
+
+// LoadComposeProject parses a single Compose file, loads .env variables, interpolates fields,
 // resolves build contexts, and orders services topologically by depends_on.
 func LoadComposeProject(path string) (*ComposeProject, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read compose file %q: %w", path, err)
+	return LoadComposeProjects([]string{path})
+}
+
+// LoadComposeProjects parses and merges one or more Compose files in order (matching
+// `docker compose -f f1 -f f2 ...`), loads .env relative to the first file, interpolates
+// fields, resolves build contexts, and orders services topologically by depends_on.
+func LoadComposeProjects(paths []string) (*ComposeProject, error) {
+	cleaned := make([]string, 0, len(paths))
+	for _, p := range paths {
+		t := strings.TrimSpace(p)
+		if t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("at least one compose file path is required")
 	}
 
-	var compose ComposeFile
-	if err := yaml.Unmarshal(data, &compose); err != nil {
-		return nil, fmt.Errorf("failed to parse compose file %q: %w", path, err)
-	}
-	if len(compose.Services) == 0 {
-		return nil, fmt.Errorf("no services defined in compose file %q", path)
+	merged := ComposeFile{
+		Services: make(map[string]ComposeService),
+		Volumes:  make(map[string]interface{}),
+		Networks: make(map[string]interface{}),
 	}
 
-	projectDir := filepath.Dir(path)
+	for _, path := range cleaned {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("unable to read compose file %q: %w", path, err)
+		}
+		var next ComposeFile
+		if err := yaml.Unmarshal(data, &next); err != nil {
+			return nil, fmt.Errorf("failed to parse compose file %q: %w", path, err)
+		}
+		mergeComposeFile(&merged, next)
+	}
+	if len(merged.Services) == 0 {
+		return nil, fmt.Errorf("no services defined in compose file %q", strings.Join(cleaned, ", "))
+	}
+
+	compose := merged
+	projectDir := filepath.Dir(cleaned[0])
 	dotEnv := loadDotEnv(filepath.Join(projectDir, ".env"))
 	lookup := func(key string) (string, bool) {
 		if val, ok := os.LookupEnv(key); ok {
@@ -170,11 +271,257 @@ func LoadComposeProject(path string) (*ComposeProject, error) {
 	return &ComposeProject{
 		Name:     projectName,
 		Dir:      projectDir,
-		File:     path,
+		File:     strings.Join(cleaned, ", "),
+		Files:    cleaned,
 		Services: ordered,
 		Volumes:  volumes,
 		Networks: networks,
 	}, nil
+}
+
+func mergeComposeFile(dst *ComposeFile, src ComposeFile) {
+	if strings.TrimSpace(src.Name) != "" {
+		dst.Name = strings.TrimSpace(src.Name)
+	}
+	if strings.TrimSpace(src.Version) != "" {
+		dst.Version = strings.TrimSpace(src.Version)
+	}
+	if dst.Services == nil {
+		dst.Services = make(map[string]ComposeService)
+	}
+	for name, svc := range src.Services {
+		if existing, ok := dst.Services[name]; ok {
+			dst.Services[name] = mergeComposeService(existing, svc)
+		} else {
+			dst.Services[name] = svc
+		}
+	}
+	dst.Volumes = mergeTopLevelResourceMap(dst.Volumes, src.Volumes)
+	dst.Networks = mergeTopLevelResourceMap(dst.Networks, src.Networks)
+}
+
+func mergeComposeService(base, override ComposeService) ComposeService {
+	out := base
+	if strings.TrimSpace(override.Image) != "" {
+		out.Image = override.Image
+	}
+	if strings.TrimSpace(override.Restart) != "" {
+		out.Restart = override.Restart
+	}
+	if override.Build != nil {
+		out.Build = mergeComposeBuild(base.Build, override.Build)
+	}
+	if len(override.Ports) > 0 {
+		out.Ports = mergeUniqueAnySlice(base.Ports, override.Ports)
+	}
+	if len(override.Volumes) > 0 {
+		out.Volumes = mergeUniqueAnySlice(base.Volumes, override.Volumes)
+	}
+	if override.Environment != nil {
+		out.Environment = mergeComposeEnv(base.Environment, override.Environment)
+	}
+	if override.DependsOn != nil {
+		out.DependsOn = mergeComposeDependsOn(base.DependsOn, override.DependsOn)
+	}
+	if override.Deploy != nil {
+		out.Deploy = mergeComposeDeploy(base.Deploy, override.Deploy)
+	}
+	return out
+}
+
+func toStringKeyMap(raw interface{}) map[string]interface{} {
+	switch m := raw.(type) {
+	case map[string]interface{}:
+		cp := make(map[string]interface{}, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		return cp
+	case map[interface{}]interface{}:
+		cp := make(map[string]interface{}, len(m))
+		for k, v := range m {
+			cp[fmt.Sprintf("%v", k)] = v
+		}
+		return cp
+	default:
+		return nil
+	}
+}
+
+func mergeTopLevelResourceMap(base, override map[string]interface{}) map[string]interface{} {
+	if len(base) == 0 && len(override) == 0 {
+		return base
+	}
+	out := make(map[string]interface{}, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		if existing, ok := out[k]; ok {
+			baseMap := toStringKeyMap(existing)
+			overMap := toStringKeyMap(v)
+			if baseMap != nil && overMap != nil {
+				for mk, mv := range overMap {
+					baseMap[mk] = mv
+				}
+				out[k] = baseMap
+				continue
+			}
+			if v == nil {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func normalizeBuildMap(raw interface{}) map[string]interface{} {
+	if raw == nil {
+		return nil
+	}
+	if s, ok := raw.(string); ok {
+		return map[string]interface{}{"context": s}
+	}
+	return toStringKeyMap(raw)
+}
+
+func mergeComposeBuild(base, override interface{}) interface{} {
+	if base == nil {
+		return override
+	}
+	bm := normalizeBuildMap(base)
+	om := normalizeBuildMap(override)
+	if bm == nil || om == nil {
+		return override
+	}
+	for k, v := range om {
+		if k == "args" {
+			bm["args"] = mergeComposeEnv(bm["args"], v)
+			continue
+		}
+		bm[k] = v
+	}
+	return bm
+}
+
+func mergeUniqueAnySlice(base, override []interface{}) []interface{} {
+	seen := make(map[string]bool, len(base)+len(override))
+	out := make([]interface{}, 0, len(base)+len(override))
+	add := func(items []interface{}) {
+		for _, item := range items {
+			key := fmt.Sprintf("%v", item)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, item)
+			}
+		}
+	}
+	add(base)
+	add(override)
+	return out
+}
+
+func envToMap(raw interface{}) map[string]interface{} {
+	out := make(map[string]interface{})
+	switch e := raw.(type) {
+	case map[string]interface{}:
+		for k, v := range e {
+			out[k] = v
+		}
+	case map[interface{}]interface{}:
+		for k, v := range e {
+			out[fmt.Sprintf("%v", k)] = v
+		}
+	case []interface{}:
+		for _, item := range e {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			if idx := strings.IndexByte(s, '='); idx >= 0 {
+				out[strings.TrimSpace(s[:idx])] = s[idx+1:]
+			} else if strings.TrimSpace(s) != "" {
+				out[strings.TrimSpace(s)] = nil
+			}
+		}
+	}
+	return out
+}
+
+func mergeComposeEnv(base, override interface{}) interface{} {
+	merged := envToMap(base)
+	for k, v := range envToMap(override) {
+		merged[k] = v
+	}
+	return merged
+}
+
+func mergeComposeDependsOn(base, override interface{}) interface{} {
+	seen := make(map[string]bool)
+	for _, d := range parseDependsOn(base) {
+		seen[d] = true
+	}
+	for _, d := range parseDependsOn(override) {
+		seen[d] = true
+	}
+	names := make([]string, 0, len(seen))
+	for k := range seen {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]interface{}, 0, len(names))
+	for _, n := range names {
+		out = append(out, n)
+	}
+	return out
+}
+
+func mergeComposeDeploy(base, override *ComposeDeploy) *ComposeDeploy {
+	if base == nil {
+		return override
+	}
+	if override == nil {
+		return base
+	}
+	cp := *base
+	if override.Replicas > 0 {
+		cp.Replicas = override.Replicas
+	}
+	if override.Resources != nil {
+		var res ComposeResources
+		if base.Resources != nil {
+			res = *base.Resources
+		}
+		if override.Resources.Limits != nil {
+			var lim ComposeResourceLimit
+			if res.Limits != nil {
+				lim = *res.Limits
+			}
+			if strings.TrimSpace(override.Resources.Limits.Cpus) != "" {
+				lim.Cpus = override.Resources.Limits.Cpus
+			}
+			if strings.TrimSpace(override.Resources.Limits.Memory) != "" {
+				lim.Memory = override.Resources.Limits.Memory
+			}
+			res.Limits = &lim
+		}
+		if override.Resources.Reservations != nil {
+			var rsv ComposeResourceLimit
+			if res.Reservations != nil {
+				rsv = *res.Reservations
+			}
+			if strings.TrimSpace(override.Resources.Reservations.Cpus) != "" {
+				rsv.Cpus = override.Resources.Reservations.Cpus
+			}
+			if strings.TrimSpace(override.Resources.Reservations.Memory) != "" {
+				rsv.Memory = override.Resources.Reservations.Memory
+			}
+			res.Reservations = &rsv
+		}
+		cp.Resources = &res
+	}
+	return &cp
 }
 
 func parseComposeResourcePlans(raw map[string]interface{}, projectName string, lookup func(string) (string, bool)) []ComposeResourcePlan {

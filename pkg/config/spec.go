@@ -50,6 +50,7 @@ type ResourceLimit struct {
 type EndpointConfig struct {
 	Name      string           `yaml:"name" json:"name"`
 	Port      int              `yaml:"port" json:"port"`
+	HostPort  int              `yaml:"hostPort,omitempty" json:"hostPort,omitempty"`
 	Protocol  string           `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 	Public    bool             `yaml:"public,omitempty" json:"public,omitempty"`
 	Domain    string           `yaml:"domain,omitempty" json:"domain,omitempty"`

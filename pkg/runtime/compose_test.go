@@ -232,4 +232,47 @@ func TestBuildComposeArgsHelpers(t *testing.T) {
 	if !reflect.DeepEqual(downArgs, []string{"compose", "-f", "docker-compose.yml", "down", "-v", "--remove-orphans"}) {
 		t.Fatalf("unexpected downArgs: %v", downArgs)
 	}
+
+	multiUp, err := BuildComposeUpArgs(ComposeUpOptions{
+		Files:  []string{"docker-compose.yml", "docker-compose.override.yml"},
+		Detach: true,
+	})
+	if err != nil {
+		t.Fatalf("multi-file BuildComposeUpArgs failed: %v", err)
+	}
+	wantMultiUp := []string{"compose", "-f", "docker-compose.yml", "-f", "docker-compose.override.yml", "up", "-d"}
+	if !reflect.DeepEqual(multiUp, wantMultiUp) {
+		t.Fatalf("expected %v, got %v", wantMultiUp, multiUp)
+	}
+
+	logsArgs, err := BuildComposeLogsArgs(ComposeLogsOptions{
+		Files:     []string{"docker-compose.yml", "docker-compose.override.yml"},
+		Services:  []string{"frontend"},
+		TailLines: 25,
+		Follow:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildComposeLogsArgs failed: %v", err)
+	}
+	wantLogs := []string{"compose", "-f", "docker-compose.yml", "-f", "docker-compose.override.yml", "logs", "--tail", "25", "-f", "frontend"}
+	if !reflect.DeepEqual(logsArgs, wantLogs) {
+		t.Fatalf("expected %v, got %v", wantLogs, logsArgs)
+	}
+}
+
+func TestComposeRunner_FormatFailureSummary(t *testing.T) {
+	psJSON := `[{"Name":"whistech-platform-frontend-1","Service":"frontend","Image":"whistech-platform-frontend","State":"running","Status":"Up 1 minute (unhealthy)","Health":"unhealthy"}]`
+	inspectJSON := `[{"State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":4,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host: Connection refused\n"}]}}}]`
+
+	runner := NewComposeRunnerWithExec(makeFakeExec([]fakeStep{
+		{stdout: psJSON, exitCode: 0},
+		{stdout: inspectJSON, exitCode: 0},
+	}, nil))
+
+	summary := runner.FormatFailureSummary(context.Background(), []string{"docker-compose.yml"}, nil)
+	for _, want := range []string{"Startup failure details", "frontend (whistech-platform-frontend-1)", "failing streak: 4", "Connection refused", "IPv4", "skipper diagnose frontend"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("expected summary to contain %q, got:\n%s", want, summary)
+		}
+	}
 }

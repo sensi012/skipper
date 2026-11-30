@@ -363,3 +363,86 @@ services:
 		t.Fatalf("expected deterministic fallback 'api', got %q", spec.Name)
 	}
 }
+
+func TestFindComposeFilesAndMultiFileMerge(t *testing.T) {
+	dir := t.TempDir()
+	baseYAML := `
+name: whistech-platform
+services:
+  db:
+    image: postgres:16.3-alpine3.20
+  api:
+    build:
+      context: ./services/api
+      target: production
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    depends_on:
+      - db
+  frontend:
+    build: ./services/frontend
+  nginx:
+    image: nginx:1.27.0-alpine3.19
+    depends_on:
+      frontend:
+        condition: service_healthy
+networks:
+  internal:
+`
+	overrideYAML := `
+services:
+  db:
+    ports:
+      - "5432:5432"
+  api:
+    build:
+      target: development
+    environment:
+      NODE_ENV: development
+      DEBUG: "true"
+  frontend:
+    ports:
+      - "5173:5173"
+`
+	basePath := filepath.Join(dir, "docker-compose.yml")
+	overPath := filepath.Join(dir, "docker-compose.override.yml")
+	_ = os.WriteFile(basePath, []byte(baseYAML), 0644)
+	_ = os.WriteFile(overPath, []byte(overrideYAML), 0644)
+
+	files, err := FindComposeFiles(dir)
+	if err != nil {
+		t.Fatalf("FindComposeFiles failed: %v", err)
+	}
+	if len(files) != 2 || filepath.Base(files[0]) != "docker-compose.yml" || filepath.Base(files[1]) != "docker-compose.override.yml" {
+		t.Fatalf("expected [docker-compose.yml docker-compose.override.yml], got %v", files)
+	}
+
+	proj, err := LoadComposeProjects(files)
+	if err != nil {
+		t.Fatalf("LoadComposeProjects failed: %v", err)
+	}
+	if len(proj.Files) != 2 || proj.Name != "whistech-platform" {
+		t.Fatalf("unexpected project metadata: name=%q files=%v", proj.Name, proj.Files)
+	}
+	if len(proj.Services) != 4 {
+		t.Fatalf("expected all 4 services (db, api, frontend, nginx), got %d", len(proj.Services))
+	}
+
+	byName := make(map[string]ProjectService, len(proj.Services))
+	for _, s := range proj.Services {
+		byName[s.Name] = s
+	}
+	if byName["db"].Image != "postgres:16.3-alpine3.20" {
+		t.Errorf("expected db image preserved from base, got %q", byName["db"].Image)
+	}
+	if byName["nginx"].Image != "nginx:1.27.0-alpine3.19" {
+		t.Errorf("expected nginx service preserved from base, got %+v", byName["nginx"])
+	}
+	if byName["api"].Target != "development" || !strings.HasSuffix(filepath.ToSlash(byName["api"].Context), "services/api") {
+		t.Errorf("expected merged api build (context=services/api, target=development), got ctx=%q target=%q", byName["api"].Context, byName["api"].Target)
+	}
+	if len(proj.Networks) != 1 || proj.Networks[0].Name != "whistech-platform_internal" {
+		t.Errorf("expected custom network preserved from base, got %+v", proj.Networks)
+	}
+}

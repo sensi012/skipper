@@ -144,7 +144,7 @@ func loadSpec() (*config.AppSpec, error) {
 func newBuildCmd() *cobra.Command {
 	var imageTag string
 	var saveTag bool
-	var composeFile string
+	var composeFiles []string
 	var servicesFilter []string
 	var discoverFlag bool
 	var dryRun bool
@@ -152,15 +152,16 @@ func newBuildCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "build",
 		Short: "Auto-detect stack and build OCI-compliant container image",
-		Long:  "Auto-detect language/Dockerfile and build OCI container images from skipper.yaml, a Docker Compose file, or discovered monorepo subdirectories.",
+		Long:  "Auto-detect language/Dockerfile and build OCI container images from skipper.yaml, Docker Compose file(s), the current directory, or discovered monorepo subdirectories.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(composeFile) != "" && discoverFlag {
+			cleanedCompose := cleanStringSlice(composeFiles)
+			if len(cleanedCompose) > 0 && discoverFlag {
 				return fmt.Errorf("--compose and --discover cannot be used together")
 			}
 
 			// Determine build mode
-			if strings.TrimSpace(composeFile) != "" {
-				return runMultiServiceComposeBuild(cmd, composeFile, false, servicesFilter, imageTag, saveTag, dryRun)
+			if len(cleanedCompose) > 0 {
+				return runMultiServiceComposeBuild(cmd, cleanedCompose, false, servicesFilter, imageTag, saveTag, dryRun)
 			}
 			if discoverFlag {
 				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
@@ -174,8 +175,25 @@ func newBuildCmd() *cobra.Command {
 				return runSingleServiceBuild(cmd, imageTag, saveTag, dryRun)
 			}
 
-			if cf, err := transpile.FindComposeFile("."); err == nil {
-				return runMultiServiceComposeBuild(cmd, cf, true, servicesFilter, imageTag, saveTag, dryRun)
+			if cfs, err := transpile.FindComposeFiles("."); err == nil {
+				return runMultiServiceComposeBuild(cmd, cfs, true, servicesFilter, imageTag, saveTag, dryRun)
+			}
+
+			// Depth 0: if current directory has a Dockerfile directly (and no --service filter), build it directly.
+			if len(cleanStringSlice(servicesFilter)) == 0 && fileExists("Dockerfile") {
+				return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, dryRun)
+			}
+
+			// Otherwise check subdirectories (depth 1..2); if none exist, fall back to depth 0 language stack detection.
+			builder := newCNBBuilder()
+			ctx := context.Background()
+			if subSvcs, err := builder.DiscoverServices(ctx, ".", 2); err == nil && len(subSvcs) > 0 {
+				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
+			}
+			if len(cleanStringSlice(servicesFilter)) == 0 {
+				if det, err := builder.Detect(ctx, "."); err == nil && det.Runtime != build.RuntimeUnknown {
+					return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, dryRun)
+				}
 			}
 
 			return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
@@ -183,9 +201,9 @@ func newBuildCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&imageTag, "tag", "t", "", "Override target OCI image tag (e.g. my-app:v1.0.0)")
 	cmd.Flags().BoolVar(&saveTag, "save", false, "Persist the built image tag into skipper.yaml")
-	cmd.Flags().StringVar(&composeFile, "compose", "", "Path to Docker Compose file for multi-service builds")
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) for multi-service builds (repeatable)")
 	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Build only specified service(s) in compose or discover mode")
-	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Scan subdirectories (depth 2) and build discovered services")
+	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Scan subdirectories (depth 2, falling back to current directory) and build discovered services")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview detected stack, build commands, and synthesized Dockerfiles without building")
 	return cmd
 }
@@ -295,8 +313,8 @@ func runSingleServiceBuild(cmd *cobra.Command, imageTag string, saveTag, dryRun 
 	return nil
 }
 
-func runMultiServiceComposeBuild(cmd *cobra.Command, composePath string, autoDetected bool, servicesFilter []string, imageTag string, saveTag, dryRun bool) error {
-	proj, err := transpile.LoadComposeProject(composePath)
+func runMultiServiceComposeBuild(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, imageTag string, saveTag, dryRun bool) error {
+	proj, err := transpile.LoadComposeProjects(composeFiles)
 	if err != nil {
 		return err
 	}
@@ -307,7 +325,7 @@ func runMultiServiceComposeBuild(cmd *cobra.Command, composePath string, autoDet
 	}
 
 	if autoDetected {
-		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s, %d services)\n", composePath, proj.Name, len(proj.Services))
+		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s, %d services)\n", formatComposeFilesDisplay(composeFiles), proj.Name, len(proj.Services))
 	}
 
 	targets := make([]build.ServiceBuildTarget, 0, len(proj.Services))
@@ -345,12 +363,12 @@ func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, i
 	builder := newCNBBuilder()
 	ctx := context.Background()
 
-	discovered, err := builder.DiscoverServices(ctx, ".", 2)
+	discovered, isRoot, err := builder.DiscoverServicesOrRoot(ctx, ".", 2)
 	if err != nil {
 		return err
 	}
 	if len(discovered) == 0 {
-		return fmt.Errorf("nothing to build: no skipper.yaml, compose file, or recognizable source found (searched 2 levels deep); run 'skipper init' or 'skipper import compose'")
+		return fmt.Errorf("nothing to build: no skipper.yaml, compose file, or recognizable source found (searched current directory and 2 levels deep); run 'skipper init' or 'skipper import compose'")
 	}
 
 	progressOut := cmd.OutOrStdout()
@@ -368,7 +386,10 @@ func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, i
 
 	targets := make([]build.ServiceBuildTarget, 0, len(discovered))
 	for _, svc := range discovered {
-		fullName := fmt.Sprintf("%s-%s", projectName, svc.Name)
+		fullName := svc.Name
+		if !isRoot {
+			fullName = fmt.Sprintf("%s-%s", projectName, svc.Name)
+		}
 		targets = append(targets, build.ServiceBuildTarget{
 			Name: svc.Name,
 			Spec: &config.AppSpec{
@@ -382,7 +403,13 @@ func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, i
 		})
 	}
 
-	return executeMultiServiceBuild(cmd, projectName, "discover", targets, servicesFilter, imageTag, saveTag, dryRun, progressOut)
+	if err := executeMultiServiceBuild(cmd, projectName, "discover", targets, servicesFilter, imageTag, saveTag, dryRun, progressOut); err != nil {
+		return err
+	}
+	if outputFormat != "json" {
+		fmt.Fprintln(cmd.OutOrStdout(), "Next: run 'skipper up --discover' to start discovered services locally.")
+	}
+	return nil
 }
 
 func executeMultiServiceBuild(cmd *cobra.Command, projectName, mode string, targets []build.ServiceBuildTarget, servicesFilter []string, imageTag string, saveTag, dryRun bool, progressOut io.Writer) error {
@@ -810,8 +837,8 @@ func newScanCmd() *cobra.Command {
 	}
 }
 
-func loadAndValidateComposeServices(composePath string, servicesFilter []string) (*transpile.ComposeProject, []string, error) {
-	proj, err := transpile.LoadComposeProject(composePath)
+func loadAndValidateComposeServices(composeFiles []string, servicesFilter []string) (*transpile.ComposeProject, []string, error) {
+	proj, err := transpile.LoadComposeProjects(composeFiles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -860,11 +887,13 @@ func printComposeStatusTable(out io.Writer, statuses []runtime.ComposeServiceSta
 	}
 }
 
-func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, servicesFilter []string, buildFlag, dryRun bool) error {
-	proj, selected, err := loadAndValidateComposeServices(composePath, servicesFilter)
+func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, buildFlag, dryRun bool) error {
+	proj, selected, err := loadAndValidateComposeServices(composeFiles, servicesFilter)
 	if err != nil {
 		return err
 	}
+	composeLabel := formatComposeFilesDisplay(composeFiles)
+	composeFileJSON := strings.Join(composeFiles, ", ")
 
 	out := cmd.OutOrStdout()
 	progressOut := out
@@ -873,12 +902,12 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 	}
 
 	if autoDetected {
-		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composePath, proj.Name)
+		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composeLabel, proj.Name)
 	}
 
 	if dryRun {
 		args, err := runtime.BuildComposeUpArgs(runtime.ComposeUpOptions{
-			File:     composePath,
+			Files:    composeFiles,
 			Services: selected,
 			Build:    buildFlag,
 			Detach:   true,
@@ -934,7 +963,8 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 				"dryRun":   true,
 				"mode":     "compose",
 				"project":  proj.Name,
-				"file":     composePath,
+				"file":     composeFileJSON,
+				"files":    composeFiles,
 				"status":   "DRY_RUN",
 				"build":    buildFlag,
 				"services": plannedServices,
@@ -944,7 +974,7 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 			})
 		}
 
-		fmt.Fprintf(out, "==> [DRY RUN] Startup plan for Compose project '%s' (%s):\n", proj.Name, composePath)
+		fmt.Fprintf(out, "==> [DRY RUN] Startup plan for Compose project '%s' (%s):\n", proj.Name, composeLabel)
 		fmt.Fprintln(out, "  Services to start/recreate:")
 		for _, ps := range plannedServices {
 			fmt.Fprintf(out, "    - %s (image: %s, action: %s)\n", ps.Service, ps.Image, ps.Action)
@@ -966,20 +996,23 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 		return nil
 	}
 
-	fmt.Fprintf(progressOut, "==> Starting Compose services from '%s' (project: %s)...\n", composePath, proj.Name)
+	fmt.Fprintf(progressOut, "==> Starting Compose services from '%s' (project: %s)...\n", composeLabel, proj.Name)
 
 	ctx := context.Background()
 	runner := newComposeRunner()
 	if err := runner.Up(ctx, runtime.ComposeUpOptions{
-		File:     composePath,
+		Files:    composeFiles,
 		Services: selected,
 		Build:    buildFlag,
 		Detach:   true,
 	}, progressOut, cmd.ErrOrStderr()); err != nil {
+		if summary := runner.FormatFailureSummary(ctx, composeFiles, selected); summary != "" {
+			fmt.Fprint(cmd.ErrOrStderr(), summary)
+		}
 		return err
 	}
 
-	statuses, statusErr := runner.Status(ctx, composePath, selected)
+	statuses, statusErr := runner.StatusWithFiles(ctx, composeFiles, selected)
 	if statusErr != nil || statuses == nil {
 		statuses = make([]runtime.ComposeServiceStatus, 0, len(proj.Services))
 		filterSet := make(map[string]bool, len(selected))
@@ -1003,7 +1036,7 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 			Timestamp:   time.Now(),
 			Type:        "MUTATION",
 			Source:      "app up",
-			Description: fmt.Sprintf("Started Compose project %s from %s (%d service(s))", proj.Name, composePath, len(statuses)),
+			Description: fmt.Sprintf("Started Compose project %s from %s (%d service(s))", proj.Name, composeLabel, len(statuses)),
 			Severity:    "INFO",
 		})
 	}
@@ -1014,7 +1047,8 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 		return enc.Encode(map[string]interface{}{
 			"mode":     "compose",
 			"project":  proj.Name,
-			"file":     composePath,
+			"file":     composeFileJSON,
+			"files":    composeFiles,
 			"services": statuses,
 		})
 	}
@@ -1026,11 +1060,13 @@ func runComposeUp(cmd *cobra.Command, composePath string, autoDetected bool, ser
 	return nil
 }
 
-func runComposeStatus(cmd *cobra.Command, composePath string, autoDetected bool, servicesFilter []string) error {
-	proj, selected, err := loadAndValidateComposeServices(composePath, servicesFilter)
+func runComposeStatus(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string) error {
+	proj, selected, err := loadAndValidateComposeServices(composeFiles, servicesFilter)
 	if err != nil {
 		return err
 	}
+	composeLabel := formatComposeFilesDisplay(composeFiles)
+	composeFileJSON := strings.Join(composeFiles, ", ")
 
 	out := cmd.OutOrStdout()
 	progressOut := out
@@ -1038,11 +1074,11 @@ func runComposeStatus(cmd *cobra.Command, composePath string, autoDetected bool,
 		progressOut = cmd.ErrOrStderr()
 	}
 	if autoDetected {
-		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composePath, proj.Name)
+		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composeLabel, proj.Name)
 	}
 
 	runner := newComposeRunner()
-	statuses, err := runner.Status(context.Background(), composePath, selected)
+	statuses, err := runner.StatusWithFiles(context.Background(), composeFiles, selected)
 	if err != nil {
 		return err
 	}
@@ -1056,7 +1092,8 @@ func runComposeStatus(cmd *cobra.Command, composePath string, autoDetected bool,
 		return enc.Encode(map[string]interface{}{
 			"mode":     "compose",
 			"project":  proj.Name,
-			"file":     composePath,
+			"file":     composeFileJSON,
+			"files":    composeFiles,
 			"services": statuses,
 		})
 	}
@@ -1069,11 +1106,13 @@ func runComposeStatus(cmd *cobra.Command, composePath string, autoDetected bool,
 	return nil
 }
 
-func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, removeVolumes, dryRun bool) error {
-	proj, err := transpile.LoadComposeProject(composePath)
+func runComposeDown(cmd *cobra.Command, composeFiles []string, autoDetected bool, removeVolumes, dryRun bool) error {
+	proj, err := transpile.LoadComposeProjects(composeFiles)
 	if err != nil {
 		return err
 	}
+	composeLabel := formatComposeFilesDisplay(composeFiles)
+	composeFileJSON := strings.Join(composeFiles, ", ")
 
 	out := cmd.OutOrStdout()
 	progressOut := out
@@ -1082,12 +1121,12 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 	}
 
 	if autoDetected {
-		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composePath, proj.Name)
+		fmt.Fprintf(progressOut, "==> No skipper.yaml found; using %s (project: %s)\n", composeLabel, proj.Name)
 	}
 
 	if dryRun {
 		args, err := runtime.BuildComposeDownArgs(runtime.ComposeDownOptions{
-			File:          composePath,
+			Files:         composeFiles,
 			RemoveVolumes: removeVolumes,
 			RemoveOrphans: true,
 		})
@@ -1131,7 +1170,8 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 				"dryRun":           true,
 				"mode":             "compose",
 				"project":          proj.Name,
-				"file":             composePath,
+				"file":             composeFileJSON,
+				"files":            composeFiles,
 				"status":           "DRY_RUN",
 				"volumesRemoved":   removeVolumes,
 				"servicesToStop":   serviceNames,
@@ -1142,7 +1182,7 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 			})
 		}
 
-		fmt.Fprintf(out, "==> [DRY RUN] Teardown plan for Compose project '%s' (%s):\n", proj.Name, composePath)
+		fmt.Fprintf(out, "==> [DRY RUN] Teardown plan for Compose project '%s' (%s):\n", proj.Name, composeLabel)
 		fmt.Fprintln(out, "  Containers to stop & remove:")
 		for _, svcName := range serviceNames {
 			fmt.Fprintf(out, "    - %s (image: %s)\n", svcName, serviceImages[svcName])
@@ -1170,11 +1210,11 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 		return nil
 	}
 
-	fmt.Fprintf(progressOut, "==> Stopping Compose project '%s' (%s)...\n", proj.Name, composePath)
+	fmt.Fprintf(progressOut, "==> Stopping Compose project '%s' (%s)...\n", proj.Name, composeLabel)
 
 	runner := newComposeRunner()
 	if err := runner.Down(context.Background(), runtime.ComposeDownOptions{
-		File:          composePath,
+		Files:         composeFiles,
 		RemoveVolumes: removeVolumes,
 		RemoveOrphans: true,
 	}, progressOut, cmd.ErrOrStderr()); err != nil {
@@ -1186,7 +1226,7 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 			Timestamp:   time.Now(),
 			Type:        "MUTATION",
 			Source:      "app down",
-			Description: fmt.Sprintf("Stopped Compose project %s from %s (volumesRemoved=%v)", proj.Name, composePath, removeVolumes),
+			Description: fmt.Sprintf("Stopped Compose project %s from %s (volumesRemoved=%v)", proj.Name, composeLabel, removeVolumes),
 			Severity:    "INFO",
 		})
 	}
@@ -1197,7 +1237,8 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 		return enc.Encode(map[string]interface{}{
 			"mode":           "compose",
 			"project":        proj.Name,
-			"file":           composePath,
+			"file":           composeFileJSON,
+			"files":          composeFiles,
 			"status":         "STOPPED",
 			"volumesRemoved": removeVolumes,
 		})
@@ -1213,38 +1254,54 @@ func runComposeDown(cmd *cobra.Command, composePath string, autoDetected bool, r
 
 func newUpCmd() *cobra.Command {
 	var imageOverride string
-	var composeFile string
+	var composeFiles []string
 	var servicesFilter []string
 	var buildFlag bool
+	var discoverFlag bool
 	var dryRun bool
 
 	cmd := &cobra.Command{
 		Use:   "up",
 		Short: "Deploy or run the application on the chosen target (docker/kubernetes)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(composeFile) != "" {
+			cleanedCompose := cleanStringSlice(composeFiles)
+			if len(cleanedCompose) > 0 && discoverFlag {
+				return fmt.Errorf("--compose and --discover cannot be used together")
+			}
+			if len(cleanedCompose) > 0 {
 				if targetRuntime != "docker" {
 					return fmt.Errorf("--compose is only supported with the docker runtime")
 				}
-				return runComposeUp(cmd, strings.TrimSpace(composeFile), false, servicesFilter, buildFlag, dryRun)
+				return runComposeUp(cmd, cleanedCompose, false, servicesFilter, buildFlag, dryRun)
+			}
+			if discoverFlag {
+				return runDiscoverUp(cmd, servicesFilter, buildFlag, dryRun)
 			}
 
 			hasExplicitSpec := appConfigFile != "" || fileExists("skipper.yaml") || fileExists("app.yaml")
 			if hasExplicitSpec {
 				if len(servicesFilter) > 0 {
-					return fmt.Errorf("--service requires compose mode")
+					return fmt.Errorf("--service requires compose or discover mode")
 				}
 			} else if targetRuntime == "docker" {
-				if cf, err := transpile.FindComposeFile("."); err == nil {
-					return runComposeUp(cmd, cf, true, servicesFilter, buildFlag, dryRun)
+				if cfs, err := transpile.FindComposeFiles("."); err == nil {
+					return runComposeUp(cmd, cfs, true, servicesFilter, buildFlag, dryRun)
 				}
 			}
 
 			if len(servicesFilter) > 0 {
-				return fmt.Errorf("--service requires compose mode")
+				return fmt.Errorf("--service requires compose or discover mode")
 			}
 
 			spec, err := loadSpec()
+			if err != nil {
+				if targetRuntime == "docker" && appConfigFile == "" {
+					if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", imageOverride, 0); inferErr == nil {
+						spec = inferred
+						err = nil
+					}
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -1367,41 +1424,50 @@ func newUpCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&imageOverride, "image", "i", "", "Override target OCI image tag for this run")
-	cmd.Flags().StringVar(&composeFile, "compose", "", "Path to Docker Compose file for multi-service lifecycle")
-	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Start only specified service(s) in compose mode")
-	cmd.Flags().BoolVar(&buildFlag, "build", false, "Build images before starting containers in compose mode")
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) for multi-service lifecycle (repeatable)")
+	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Start only specified service(s) in compose or discover mode")
+	cmd.Flags().BoolVar(&buildFlag, "build", false, "Build images before starting containers in compose or discover mode")
+	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Discover and start standalone services on a shared Docker network")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview containers, networks, or manifests to be created without executing")
 	return cmd
 }
 
 func newStatusCmd() *cobra.Command {
-	var composeFile string
+	var composeFiles []string
 	var servicesFilter []string
+	var discoverFlag bool
 
 	cmd := &cobra.Command{
 		Use:   "status [name]",
 		Short: "Inspect live status of running workload",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(composeFile) != "" {
+			cleanedCompose := cleanStringSlice(composeFiles)
+			if len(cleanedCompose) > 0 && discoverFlag {
+				return fmt.Errorf("--compose and --discover cannot be used together")
+			}
+			if len(cleanedCompose) > 0 {
 				if targetRuntime != "docker" {
 					return fmt.Errorf("--compose is only supported with the docker runtime")
 				}
-				return runComposeStatus(cmd, strings.TrimSpace(composeFile), false, servicesFilter)
+				return runComposeStatus(cmd, cleanedCompose, false, servicesFilter)
+			}
+			if discoverFlag {
+				return runDiscoverStatus(cmd, servicesFilter)
 			}
 
 			hasExplicitSpec := len(args) > 0 || appConfigFile != "" || fileExists("skipper.yaml") || fileExists("app.yaml")
 			if hasExplicitSpec {
 				if len(servicesFilter) > 0 {
-					return fmt.Errorf("--service requires compose mode")
+					return fmt.Errorf("--service requires compose or discover mode")
 				}
 			} else if targetRuntime == "docker" {
-				if cf, err := transpile.FindComposeFile("."); err == nil {
-					return runComposeStatus(cmd, cf, true, servicesFilter)
+				if cfs, err := transpile.FindComposeFiles("."); err == nil {
+					return runComposeStatus(cmd, cfs, true, servicesFilter)
 				}
 			}
 
 			if len(servicesFilter) > 0 {
-				return fmt.Errorf("--service requires compose mode")
+				return fmt.Errorf("--service requires compose or discover mode")
 			}
 
 			spec, err := loadSpec()
@@ -1411,6 +1477,11 @@ func newStatusCmd() *cobra.Command {
 			}
 			if len(args) > 0 {
 				workloadName = args[0]
+			}
+			if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" {
+				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0); inferErr == nil {
+					workloadName = inferred.Name
+				}
 			}
 			if strings.TrimSpace(workloadName) == "" {
 				return fmt.Errorf("workload name required")
@@ -1435,19 +1506,69 @@ func newStatusCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&composeFile, "compose", "", "Path to Docker Compose file to inspect multi-service status")
-	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Inspect only specified service(s) in compose mode")
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) to inspect multi-service status (repeatable)")
+	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Inspect only specified service(s) in compose or discover mode")
+	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Inspect status of discovered standalone services")
 	return cmd
 }
 
 func newLogsCmd() *cobra.Command {
 	var follow bool
 	var tail int64
+	var composeFiles []string
 
 	cmd := &cobra.Command{
 		Use:   "logs [name]",
-		Short: "Stream logs from local container or Kubernetes pod",
+		Short: "Stream logs from local container, Compose service, or Kubernetes pod",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			cleanedCompose := cleanStringSlice(composeFiles)
+			autoCompose := false
+			if len(cleanedCompose) == 0 && targetRuntime == "docker" && appConfigFile == "" && !fileExists("skipper.yaml") && !fileExists("app.yaml") {
+				if cfs, err := transpile.FindComposeFiles("."); err == nil {
+					cleanedCompose = cfs
+					autoCompose = true
+				}
+			}
+
+			if len(cleanedCompose) > 0 {
+				if targetRuntime != "docker" {
+					return fmt.Errorf("--compose is only supported with the docker runtime")
+				}
+				proj, err := transpile.LoadComposeProjects(cleanedCompose)
+				if err != nil {
+					return err
+				}
+				svcSet := make(map[string]bool, len(proj.Services))
+				avail := make([]string, 0, len(proj.Services))
+				for _, s := range proj.Services {
+					svcSet[s.Name] = true
+					avail = append(avail, s.Name)
+				}
+
+				var targetServices []string
+				useComposeLogs := true
+				if len(args) > 0 {
+					req := strings.TrimSpace(args[0])
+					if svcSet[req] {
+						targetServices = []string{req}
+					} else if !autoCompose {
+						return fmt.Errorf("unknown compose service %q; available services: %s", req, strings.Join(avail, ", "))
+					} else {
+						// Auto-detected compose, but user may have passed a raw container name (e.g. project-svc-1).
+						useComposeLogs = false
+					}
+				}
+				if useComposeLogs {
+					runner := newComposeRunner()
+					return runner.Logs(context.Background(), runtime.ComposeLogsOptions{
+						Files:     cleanedCompose,
+						Services:  targetServices,
+						TailLines: tail,
+						Follow:    follow,
+					}, cmd.OutOrStdout(), cmd.ErrOrStderr())
+				}
+			}
+
 			spec, err := loadSpec()
 			workloadName := ""
 			if err == nil {
@@ -1470,56 +1591,142 @@ func newLogsCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&follow, "follow", false, "Stream live logs continuously")
 	cmd.Flags().Int64VarP(&tail, "tail", "t", 50, "Lines of recent log output to display")
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) to resolve service logs (repeatable)")
 	return cmd
 }
 
 func newDiagnoseCmd() *cobra.Command {
-	return &cobra.Command{
+	var composeFiles []string
+	var servicesFilter []string
+	var failOnFindings bool
+
+	cmd := &cobra.Command{
 		Use:   "diagnose [name]",
-		Short: "Diagnose workload using 8 deterministic detectors and context-grounded operational memory",
+		Short: "Diagnose workload using deterministic detectors, Docker health state, and operational memory",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			spec, err := loadSpec()
-			workloadName := ""
-			if err == nil {
-				workloadName = spec.Name
-			}
-			if len(args) > 0 {
-				workloadName = args[0]
-			}
-			if strings.TrimSpace(workloadName) == "" {
-				return fmt.Errorf("workload name required")
+			cleanedCompose := cleanStringSlice(composeFiles)
+			cleanedServices := cleanStringSlice(servicesFilter)
+			autoCompose := false
+
+			if len(cleanedCompose) == 0 && targetRuntime == "docker" && appConfigFile == "" && !fileExists("skipper.yaml") && !fileExists("app.yaml") {
+				if cfs, err := transpile.FindComposeFiles("."); err == nil {
+					cleanedCompose = cfs
+					autoCompose = true
+				}
 			}
 
 			out := cmd.OutOrStdout()
 			ledger, _ := opmem.NewOperationalMemoryLedger("")
 			engine := newContextGroundedEngine(ledger)
+			engine.Runtime = targetRuntime
 			ctx := context.Background()
 
-			if outputFormat != "json" {
-				fmt.Fprintf(out, "==> Evaluating deterministic diagnostic matrix & operational context on '%s'...\n", workloadName)
+			var targets []string
+			var composeAvail []string
+
+			if len(cleanedCompose) > 0 {
+				if targetRuntime != "docker" {
+					return fmt.Errorf("--compose is only supported with the docker runtime")
+				}
+				proj, err := transpile.LoadComposeProjects(cleanedCompose)
+				if err != nil {
+					return err
+				}
+				svcSet := make(map[string]bool, len(proj.Services))
+				for _, s := range proj.Services {
+					svcSet[s.Name] = true
+					composeAvail = append(composeAvail, s.Name)
+				}
+
+				wantedServices := append([]string{}, cleanedServices...)
+				directContainer := ""
+				if len(args) > 0 {
+					req := strings.TrimSpace(args[0])
+					if svcSet[req] {
+						wantedServices = append(wantedServices, req)
+					} else if !autoCompose {
+						return fmt.Errorf("unknown compose service %q; available services: %s", req, strings.Join(composeAvail, ", "))
+					} else {
+						directContainer = req
+					}
+				}
+
+				if directContainer != "" {
+					targets = []string{directContainer}
+				} else {
+					runner := newComposeRunner()
+					statuses, err := runner.StatusWithFiles(ctx, cleanedCompose, wantedServices)
+					if err != nil {
+						return err
+					}
+					for _, st := range statuses {
+						if strings.TrimSpace(st.Name) != "" {
+							targets = append(targets, st.Name)
+						}
+					}
+					if len(targets) == 0 {
+						if len(wantedServices) > 0 {
+							return fmt.Errorf("no containers found for compose service(s) %s in project %q; run 'skipper up' first", strings.Join(wantedServices, ", "), proj.Name)
+						}
+						return fmt.Errorf("no containers found for compose project %q; run 'skipper up' first", proj.Name)
+					}
+				}
+			} else {
+				if len(cleanedServices) > 0 {
+					return fmt.Errorf("--service requires compose mode")
+				}
+				spec, err := loadSpec()
+				workloadName := ""
+				if err == nil {
+					workloadName = spec.Name
+				}
+				if len(args) > 0 {
+					workloadName = args[0]
+				}
+				if strings.TrimSpace(workloadName) == "" {
+					return fmt.Errorf("workload name required")
+				}
+				targets = []string{workloadName}
 			}
-			findings, err := engine.RunDiagnostics(ctx, namespace, workloadName)
-			if err != nil {
-				return err
+
+			var allFindings []diagnostics.DiagnosticFinding
+			for _, target := range targets {
+				if outputFormat != "json" {
+					fmt.Fprintf(out, "==> Evaluating deterministic diagnostic matrix & operational context on '%s'...\n", target)
+				}
+				findings, err := engine.RunDiagnostics(ctx, namespace, target)
+				if err != nil {
+					if len(composeAvail) > 0 && strings.Contains(err.Error(), "not found") {
+						return fmt.Errorf("%w (compose services: %s)", err, strings.Join(composeAvail, ", "))
+					}
+					return err
+				}
+				allFindings = append(allFindings, findings...)
 			}
 
 			if outputFormat == "json" {
-				if findings == nil {
-					findings = []diagnostics.DiagnosticFinding{}
+				if allFindings == nil {
+					allFindings = []diagnostics.DiagnosticFinding{}
 				}
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(findings)
+				if err := enc.Encode(allFindings); err != nil {
+					return err
+				}
+				if failOnFindings && len(allFindings) > 0 {
+					return fmt.Errorf("diagnostics detected %d anomaly/anomalies", len(allFindings))
+				}
+				return nil
 			}
 
-			if len(findings) == 0 {
+			if len(allFindings) == 0 {
 				fmt.Fprintln(out, "[DIAGNOSIS COMPLETE: 0 ANOMALIES DETECTED] Workload appears healthy.")
 				return nil
 			}
 
-			fmt.Fprintf(out, "\n=== DIAGNOSTIC REPORT: %d INCIDENT(S) IDENTIFIED ===\n\n", len(findings))
-			for i, f := range findings {
-				fmt.Fprintf(out, "[%d] %s: %s (Confidence: %.0f%%)\n", i+1, f.Severity, f.DetectorName, f.Confidence*100)
+			fmt.Fprintf(out, "\n=== DIAGNOSTIC REPORT: %d INCIDENT(S) IDENTIFIED ===\n\n", len(allFindings))
+			for i, f := range allFindings {
+				fmt.Fprintf(out, "[%d] %s: %s on %s (Confidence: %.0f%%)\n", i+1, f.Severity, f.DetectorName, f.WorkloadName, f.Confidence*100)
 				fmt.Fprintf(out, "    Root Cause:    %s\n", f.RootCause)
 				if len(f.Evidence) > 0 {
 					fmt.Fprintf(out, "    Evidence:      %s\n", f.Evidence[0])
@@ -1533,9 +1740,16 @@ func newDiagnoseCmd() *cobra.Command {
 				}
 				fmt.Fprintln(out)
 			}
+			if failOnFindings {
+				return fmt.Errorf("diagnostics detected %d anomaly/anomalies", len(allFindings))
+			}
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) to resolve services (repeatable)")
+	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Diagnose only specified service(s) in compose mode")
+	cmd.Flags().BoolVar(&failOnFindings, "fail-on-findings", false, "Exit non-zero if one or more anomalies are detected")
+	return cmd
 }
 
 func newRightsizingCmd() *cobra.Command {
@@ -1799,7 +2013,9 @@ func newTimeTravelCmd() *cobra.Command {
 }
 
 func newDownCmd() *cobra.Command {
-	var composeFile string
+	var composeFiles []string
+	var servicesFilter []string
+	var discoverFlag bool
 	var removeVolumes bool
 	var dryRun bool
 
@@ -1807,17 +2023,24 @@ func newDownCmd() *cobra.Command {
 		Use:   "down [name]",
 		Short: "Stop running workload on target runtime",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(composeFile) != "" {
+			cleanedCompose := cleanStringSlice(composeFiles)
+			if len(cleanedCompose) > 0 && discoverFlag {
+				return fmt.Errorf("--compose and --discover cannot be used together")
+			}
+			if len(cleanedCompose) > 0 {
 				if targetRuntime != "docker" {
 					return fmt.Errorf("--compose is only supported with the docker runtime")
 				}
-				return runComposeDown(cmd, strings.TrimSpace(composeFile), false, removeVolumes, dryRun)
+				return runComposeDown(cmd, cleanedCompose, false, removeVolumes, dryRun)
+			}
+			if discoverFlag {
+				return runDiscoverDown(cmd, servicesFilter, dryRun)
 			}
 
 			hasExplicitSpec := len(args) > 0 || appConfigFile != "" || fileExists("skipper.yaml") || fileExists("app.yaml")
 			if !hasExplicitSpec && targetRuntime == "docker" {
-				if cf, err := transpile.FindComposeFile("."); err == nil {
-					return runComposeDown(cmd, cf, true, removeVolumes, dryRun)
+				if cfs, err := transpile.FindComposeFiles("."); err == nil {
+					return runComposeDown(cmd, cfs, true, removeVolumes, dryRun)
 				}
 			}
 
@@ -1828,6 +2051,12 @@ func newDownCmd() *cobra.Command {
 			}
 			if len(args) > 0 {
 				workloadName = args[0]
+			}
+			if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" {
+				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0); inferErr == nil {
+					spec = inferred
+					workloadName = inferred.Name
+				}
 			}
 			if strings.TrimSpace(workloadName) == "" {
 				return fmt.Errorf("workload name required")
@@ -1928,7 +2157,9 @@ func newDownCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&composeFile, "compose", "", "Path to Docker Compose file for multi-service teardown")
+	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) for multi-service teardown (repeatable)")
+	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Stop only specified service(s) in discover mode")
+	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Stop discovered standalone services and shared network")
 	cmd.Flags().BoolVarP(&removeVolumes, "volumes", "v", false, "Remove named volumes declared in the Compose file")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview containers, networks, and volumes that will be stopped or deleted without executing")
 	return cmd

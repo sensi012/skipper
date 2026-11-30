@@ -162,3 +162,96 @@ func TestContextGroundedEngineAndInputValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestContextGroundedEngine_DockerRuntime(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("detects unhealthy container with IPv4/IPv6 hint", func(t *testing.T) {
+		inspectJSON := `[{"Name":"/whistech-platform-frontend-1","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":4,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host: Connection refused\n"}]}}}]`
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "docker"
+		eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "inspect" {
+				return fakeDiagExec(inspectJSON, 0)(ctx, name, args...)
+			}
+			return fakeDiagExec("nginx started on port 80\n", 0)(ctx, name, args...)
+		})
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "whistech-platform-frontend-1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) == 0 {
+			t.Fatalf("expected unhealthy finding, got 0 findings")
+		}
+		f := findings[0]
+		if f.DetectorName != "ContainerHealthDetector" || f.Severity != SeverityCritical {
+			t.Fatalf("expected CRITICAL ContainerHealthDetector, got %+v", f)
+		}
+		joinedEv := strings.Join(f.Evidence, "\n")
+		if !strings.Contains(joinedEv, "failing streak: 4") || !strings.Contains(joinedEv, "Connection refused") {
+			t.Errorf("expected failing streak and probe output in evidence, got: %v", f.Evidence)
+		}
+		if !strings.Contains(f.SuggestedFix, "IPv4") || !strings.Contains(f.SuggestedFix, "IPv6") {
+			t.Errorf("expected IPv4/IPv6 binding hint in SuggestedFix, got: %s", f.SuggestedFix)
+		}
+	})
+
+	t.Run("errors on nonexistent container", func(t *testing.T) {
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "docker"
+		eng.SetExecCommand(fakeDiagExec("Error: No such object: frontend\n", 1))
+
+		_, err := eng.RunDiagnostics(ctx, "default", "frontend")
+		if err == nil {
+			t.Fatal("expected error for nonexistent container, got nil")
+		}
+		if !strings.Contains(err.Error(), "not found") {
+			t.Errorf("expected 'not found' error, got: %v", err)
+		}
+	})
+
+	t.Run("detects OOMKilled, exited, and created containers", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			inspectJSON  string
+			wantDetector string
+		}{
+			{
+				name:         "oomkilled",
+				inspectJSON:  `[{"State":{"Status":"exited","Running":false,"OOMKilled":true,"ExitCode":137}}]`,
+				wantDetector: "OOMKilledDetector",
+			},
+			{
+				name:         "exited nonzero",
+				inspectJSON:  `[{"State":{"Status":"exited","Running":false,"ExitCode":1,"Error":"boom"}}]`,
+				wantDetector: "CrashLoopDetector",
+			},
+			{
+				name:         "created blocked dependency",
+				inspectJSON:  `[{"State":{"Status":"created","Running":false,"ExitCode":0}}]`,
+				wantDetector: "DependencyBlockedDetector",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				eng := NewContextGroundedEngine(nil)
+				eng.Runtime = "docker"
+				eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					if len(args) > 0 && args[0] == "inspect" {
+						return fakeDiagExec(tc.inspectJSON, 0)(ctx, name, args...)
+					}
+					return fakeDiagExec("fatal startup error\n", 0)(ctx, name, args...)
+				})
+				findings, err := eng.RunDiagnostics(ctx, "default", "svc-1")
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(findings) == 0 || findings[0].DetectorName != tc.wantDetector {
+					t.Fatalf("expected %s, got %+v", tc.wantDetector, findings)
+				}
+			})
+		}
+	})
+}

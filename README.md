@@ -38,12 +38,14 @@ skipper up       # Run locally on Docker (or add -r kubernetes)
 For active coding, run `skipper dev` to watch files, rebuild, and redeploy on save.
 
 ### Existing Docker Compose Repo (Zero Config)
-In any repository with `compose.yaml` or `docker-compose.yml` (and no `skipper.yaml`), Skipper auto-detects Compose mode:
+In any repository with `compose.yaml` or `docker-compose.yml` (and no `skipper.yaml`), Skipper auto-detects Compose mode (automatically merging `docker-compose.override.yml` / `compose.override.yaml` or `COMPOSE_FILE`, and supporting repeatable `--compose` flags across `build`, `up`, `status`, `logs`, `diagnose`, and `down`):
 
 ```bash
 skipper build
 skipper up
 skipper status
+skipper logs <service>
+skipper diagnose <service>
 skipper down -v
 ```
 

@@ -4,6 +4,8 @@
 - **Zero Vendor Lock-In:** Every abstraction compiles to standard OCI images and standard Kubernetes manifests (`kubectl`, `helm`, ArgoCD, Flux compatible).
 - **Deterministic Diagnostics First:** Evaluate hard deterministic signals (exit codes, cgroup OOM, TCP/K8s conditions) before probabilistic reasoning.
 - **Strict CLI Output Hygiene:** With `--format json`, write only valid JSON to `stdout` and route progress/banners to `stderr`. Never panic on bad user input or unreachable daemons.
+- **Runtime & Inspect Error Honesty:** Diagnostic and status commands must validate target existence on the active `--runtime` (`docker` vs `kubernetes`) and fail non-zero when a target is missing or the daemon is unreachable—never swallow errors into `"0 anomalies"` / `"healthy"`. Inspect Docker `.State` and `.State.Health` directly before log regexes.
+- **Lifecycle Flag & Mode Symmetry:** Workspace modes (`--compose` repeatable slice + override auto-merge, `--discover` depth `1..2` with depth-`0` leaf fallback, and zero-config depth-`0` single-service) must behave consistently across `build`, `up`, `down`, `status`, `logs`, and `diagnose`.
 - **Kubernetes Production Defaults:** Keep `readOnlyRootFilesystem: true` paired with a writable `/tmp` `emptyDir: {}`, normalize memory/CPU units bidirectionally (`m`/`mb`/`g` <-> `Mi`/`Gi`), and fall back to `tcpSocket` probes when `spec.Health` HTTP paths are unset.
 
 ## Git, CI & Release Guardrails

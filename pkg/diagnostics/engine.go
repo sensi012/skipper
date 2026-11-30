@@ -2,6 +2,7 @@ package diagnostics
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -275,6 +276,7 @@ func (d *DNSResolutionDetector) Evaluate(ctx context.Context, ns, workload, logs
 type ContextGroundedEngine struct {
 	Matrix      *DeterministicMatrix
 	Ledger      *opmem.OperationalMemoryLedger
+	Runtime     string
 	execCommand func(ctx context.Context, name string, arg ...string) *exec.Cmd
 }
 
@@ -287,11 +289,182 @@ func NewContextGroundedEngine(ledger *opmem.OperationalMemoryLedger) *ContextGro
 	}
 }
 
+// SetExecCommand overrides the command factory used to inspect containers/deployments (primarily for tests).
+func (e *ContextGroundedEngine) SetExecCommand(fn func(ctx context.Context, name string, arg ...string) *exec.Cmd) {
+	if fn == nil {
+		fn = exec.CommandContext
+	}
+	e.execCommand = fn
+}
+
 func (e *ContextGroundedEngine) command(ctx context.Context, name string, arg ...string) *exec.Cmd {
 	if e.execCommand != nil {
 		return e.execCommand(ctx, name, arg...)
 	}
 	return exec.CommandContext(ctx, name, arg...)
+}
+
+type dockerHealthLogEntry struct {
+	ExitCode int    `json:"ExitCode"`
+	Output   string `json:"Output"`
+}
+
+type dockerHealthState struct {
+	Status        string                 `json:"Status"`
+	FailingStreak int                    `json:"FailingStreak"`
+	Log           []dockerHealthLogEntry `json:"Log"`
+}
+
+type dockerContainerState struct {
+	Status     string             `json:"Status"`
+	Running    bool               `json:"Running"`
+	Paused     bool               `json:"Paused"`
+	Restarting bool               `json:"Restarting"`
+	OOMKilled  bool               `json:"OOMKilled"`
+	Dead       bool               `json:"Dead"`
+	ExitCode   int                `json:"ExitCode"`
+	Error      string             `json:"Error"`
+	Health     *dockerHealthState `json:"Health"`
+}
+
+type dockerInspectEntry struct {
+	Name  string               `json:"Name"`
+	State dockerContainerState `json:"State"`
+}
+
+func trimEvidenceText(s string, maxLen int) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", " | "))
+	if maxLen > 0 && len(cleaned) > maxLen {
+		return cleaned[:maxLen-3] + "..."
+	}
+	return cleaned
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (e *ContextGroundedEngine) recordFindingEvent(workload string, f DiagnosticFinding) {
+	if e.Ledger == nil {
+		return
+	}
+	_ = e.Ledger.RecordTelemetryEvent(&opmem.CausalEvent{
+		Timestamp:   time.Now(),
+		Type:        "SYSTEM_SIGNAL",
+		Source:      f.DetectorName,
+		Description: fmt.Sprintf("[%s] %s on %s: %s", f.Severity, f.DetectorName, workload, f.RootCause),
+		Severity:    string(f.Severity),
+	})
+}
+
+func evaluateDockerContainerState(workload string, state dockerContainerState, tailLogs string) []DiagnosticFinding {
+	var findings []DiagnosticFinding
+	now := time.Now()
+
+	// 1. Docker healthcheck status (unhealthy or failing starting probe)
+	if state.Health != nil {
+		hStatus := strings.ToLower(strings.TrimSpace(state.Health.Status))
+		if hStatus == "unhealthy" || (hStatus == "starting" && state.Health.FailingStreak > 0) {
+			severity := SeverityCritical
+			confidence := 1.0
+			if hStatus == "starting" {
+				severity = SeverityWarning
+				confidence = 0.90
+			}
+
+			evidence := []string{
+				fmt.Sprintf("Docker health status: %s (failing streak: %d)", hStatus, state.Health.FailingStreak),
+			}
+			var lastOut string
+			if len(state.Health.Log) > 0 {
+				last := state.Health.Log[len(state.Health.Log)-1]
+				lastOut = trimEvidenceText(last.Output, 300)
+				if lastOut != "" {
+					evidence = append(evidence, fmt.Sprintf("Last healthcheck exit code %d: %s", last.ExitCode, lastOut))
+				} else {
+					evidence = append(evidence, fmt.Sprintf("Last healthcheck exited with code %d", last.ExitCode))
+				}
+			}
+
+			rootCause := fmt.Sprintf("Docker container healthcheck is %s (failing streak: %d).", hStatus, state.Health.FailingStreak)
+			suggestedFix := "Inspect the container's HEALTHCHECK command, exposed port, and application readiness endpoint."
+			if state.Running && strings.Contains(strings.ToLower(lastOut), "connection refused") {
+				rootCause = "Container healthcheck probe is failing with 'Connection refused' while the container process is running."
+				suggestedFix = "Verify the healthcheck port matches the listener port, and check IPv4 (127.0.0.1 / 0.0.0.0) vs IPv6 (localhost -> ::1) binding (e.g., BusyBox wget to localhost may hit ::1 when nginx listens only on IPv4)."
+			}
+
+			findings = append(findings, DiagnosticFinding{
+				DetectorName:   "ContainerHealthDetector",
+				Severity:       severity,
+				WorkloadName:   workload,
+				RootCause:      rootCause,
+				Evidence:       evidence,
+				SuggestedFix:   suggestedFix,
+				RemediationCmd: fmt.Sprintf("skipper logs %s", workload),
+				Confidence:     confidence,
+				Timestamp:      now,
+			})
+		}
+	}
+
+	// 2. Container lifecycle state (OOMKilled, exited non-zero, restarting, dead, or created/blocked)
+	status := strings.ToLower(strings.TrimSpace(state.Status))
+	switch {
+	case state.OOMKilled || state.ExitCode == 137:
+		findings = append(findings, DiagnosticFinding{
+			DetectorName:   "OOMKilledDetector",
+			Severity:       SeverityCritical,
+			WorkloadName:   workload,
+			RootCause:      "Container terminated by Linux Kernel OOM (Out Of Memory) Killer. Memory limit breached.",
+			Evidence:       []string{fmt.Sprintf("Docker state: status=%s, oomKilled=%v, exitCode=%d", status, state.OOMKilled, state.ExitCode)},
+			SuggestedFix:   "Increase memory limits in skipper.yaml or docker-compose.yml (e.g. '512Mi' -> '1Gi')",
+			RemediationCmd: "skipper rightsize",
+			Confidence:     1.0,
+			Timestamp:      now,
+		})
+	case state.Restarting || ((status == "exited" || status == "dead") && state.ExitCode != 0):
+		evidence := []string{
+			fmt.Sprintf("Docker state: status=%s, exitCode=%d", status, state.ExitCode),
+		}
+		if strings.TrimSpace(state.Error) != "" {
+			evidence = append(evidence, fmt.Sprintf("Docker error: %s", strings.TrimSpace(state.Error)))
+		}
+		if lastLine := trimEvidenceText(lastNonEmptyLine(tailLogs), 200); lastLine != "" {
+			evidence = append(evidence, fmt.Sprintf("Last log line: %s", lastLine))
+		}
+		findings = append(findings, DiagnosticFinding{
+			DetectorName:   "CrashLoopDetector",
+			Severity:       SeverityCritical,
+			WorkloadName:   workload,
+			RootCause:      fmt.Sprintf("Container is %s (exit code %d).", status, state.ExitCode),
+			Evidence:       evidence,
+			SuggestedFix:   "Inspect container logs and startup configuration or run 'skipper debug' to troubleshoot",
+			RemediationCmd: fmt.Sprintf("skipper logs %s", workload),
+			Confidence:     0.95,
+			Timestamp:      now,
+		})
+	case status == "created":
+		findings = append(findings, DiagnosticFinding{
+			DetectorName:   "DependencyBlockedDetector",
+			Severity:       SeverityWarning,
+			WorkloadName:   workload,
+			RootCause:      "Container was created but never started (typically waiting on an unhealthy or failed depends_on dependency).",
+			Evidence:       []string{"Docker state: created (not started)"},
+			SuggestedFix:   "Check dependent services with 'skipper status' or 'skipper diagnose' and fix unhealthy upstream dependencies first",
+			RemediationCmd: "skipper status",
+			Confidence:     0.95,
+			Timestamp:      now,
+		})
+	}
+
+	return findings
 }
 
 // RunDiagnostics executes the full deterministic + contextual analysis
@@ -306,10 +479,57 @@ func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload
 		return nil, err
 	}
 
-	// 1. Gather recent logs from target
-	tailLogs := ""
-	cmd := e.command(ctx, "kubectl", "logs", fmt.Sprintf("deployment/%s", workload), "-n", ns, "--tail=100")
-	if out, err := cmd.CombinedOutput(); err == nil {
+	runtimeMode := strings.ToLower(strings.TrimSpace(e.Runtime))
+	if runtimeMode == "" {
+		runtimeMode = "kubernetes"
+	}
+
+	var tailLogs string
+	var stateFindings []DiagnosticFinding
+
+	if runtimeMode == "docker" {
+		inspectCmd := e.command(ctx, "docker", "inspect", workload)
+		inspectOut, err := inspectCmd.CombinedOutput()
+		if err != nil {
+			detail := strings.TrimSpace(string(inspectOut))
+			lower := strings.ToLower(detail)
+			if strings.Contains(lower, "no such object") || strings.Contains(lower, "no such container") {
+				return nil, fmt.Errorf("container %q not found", workload)
+			}
+			if detail != "" {
+				return nil, fmt.Errorf("failed to inspect docker container %q: %w (%s)", workload, err, detail)
+			}
+			return nil, fmt.Errorf("failed to inspect docker container %q: %w", workload, err)
+		}
+
+		var entries []dockerInspectEntry
+		if err := json.Unmarshal(inspectOut, &entries); err != nil || len(entries) == 0 {
+			return nil, fmt.Errorf("container %q not found or returned invalid inspect payload", workload)
+		}
+		state := entries[0].State
+
+		if !strings.EqualFold(strings.TrimSpace(state.Status), "created") {
+			logCmd := e.command(ctx, "docker", "logs", "--tail", "100", workload)
+			if out, err := logCmd.CombinedOutput(); err == nil {
+				tailLogs = string(out)
+			}
+		}
+
+		stateFindings = evaluateDockerContainerState(workload, state, tailLogs)
+		for _, f := range stateFindings {
+			e.recordFindingEvent(workload, f)
+		}
+	} else {
+		// Kubernetes runtime: fail fast if deployment does not exist or cluster is unreachable
+		cmd := e.command(ctx, "kubectl", "logs", fmt.Sprintf("deployment/%s", workload), "-n", ns, "--tail=100")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				return nil, fmt.Errorf("kubernetes workload %q in namespace %q not found or unreachable: %w (%s)", workload, ns, err, detail)
+			}
+			return nil, fmt.Errorf("kubernetes workload %q in namespace %q not found or unreachable: %w", workload, ns, err)
+		}
 		tailLogs = string(out)
 	}
 
@@ -319,14 +539,28 @@ func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload
 		timeline, _ = e.Ledger.QueryTimeline(workload, 1*time.Hour)
 	}
 
-	// 3. Evaluate deterministic matrix
+	// 3. Evaluate deterministic log matrix and merge without duplicating state detectors
 	matrix := e.Matrix
 	if matrix == nil {
 		matrix = NewDeterministicMatrix(e.Ledger)
 	}
-	findings, err := matrix.Diagnose(ctx, ns, workload, tailLogs)
+	logFindings, err := matrix.Diagnose(ctx, ns, workload, tailLogs)
 	if err != nil {
 		return nil, err
+	}
+
+	findings := make([]DiagnosticFinding, 0, len(stateFindings)+len(logFindings))
+	seenDetectors := make(map[string]bool, len(stateFindings))
+	for _, f := range stateFindings {
+		findings = append(findings, f)
+		seenDetectors[f.DetectorName] = true
+	}
+	for _, f := range logFindings {
+		if seenDetectors[f.DetectorName] {
+			continue
+		}
+		findings = append(findings, f)
+		seenDetectors[f.DetectorName] = true
 	}
 
 	// 4. Ground findings with timeline causal context
