@@ -29,7 +29,8 @@
     "url": "https://github.com/fastapi/full-stack-fastapi-template.git",
     "kind": "compose",
     "expect": "pass",
-    "notes": "Full-stack FastAPI + React + Postgres Compose template"
+    "allowExited": ["playwright", "prestart"],
+    "notes": "Full-stack FastAPI + React + Postgres Compose template (playwright/prestart are one-shot Exited(0) services in compose.override.yml)"
   },
   {
     "name": "awesome-flask-single",
