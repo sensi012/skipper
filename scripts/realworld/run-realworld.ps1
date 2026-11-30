@@ -291,8 +291,17 @@ function Invoke-ComposeStatusPoll {
     param(
         [string]$SkipperExe,
         [string]$LogDir,
-        [int]$TimeoutSec
+        [int]$TimeoutSec,
+        [string[]]$AllowExited = @()
     )
+    $allowExitedSet = @{}
+    foreach ($ae in $AllowExited) {
+        $t = ([string]$ae).Trim().ToLowerInvariant()
+        if ($t -ne "") {
+            $allowExitedSet[$t] = $true
+        }
+    }
+
     $deadline = (Get-Date).AddSeconds(120)
     $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
     $attemptTimeout = [Math]::Min($TimeoutSec, 60)
@@ -312,6 +321,7 @@ function Invoke-ComposeStatusPoll {
         }
 
         $allRunning = ($services.Count -gt 0)
+        $runningCount = 0
         $nonRunning = @()
         $exitedEarly = $false
         foreach ($svc in $services) {
@@ -319,14 +329,24 @@ function Invoke-ComposeStatusPoll {
             if ($null -ne $svc.state) {
                 $st = ([string]$svc.state).Trim().ToLowerInvariant()
             }
-            if ($st -ne "running") {
-                $allRunning = $false
-                $svcLabel = if ($svc.service) { $svc.service } else { $svc.name }
-                $nonRunning += ($svcLabel + "=" + $st)
-                if ($st -eq "exited" -or $st -eq "dead") {
-                    $exitedEarly = $true
-                }
+            $svcLabel = if ($svc.service) { [string]$svc.service } else { [string]$svc.name }
+            $svcKey = $svcLabel.Trim().ToLowerInvariant()
+            $statusStr = if ($null -ne $svc.status) { [string]$svc.status } else { "" }
+            if ($st -eq "running") {
+                $runningCount++
+                continue
             }
+            if ($st -eq "exited" -and $allowExitedSet.ContainsKey($svcKey) -and $statusStr -match 'Exited \(0\)') {
+                continue
+            }
+            $allRunning = $false
+            $nonRunning += ($svcLabel + "=" + $st)
+            if ($st -eq "exited" -or $st -eq "dead") {
+                $exitedEarly = $true
+            }
+        }
+        if ($runningCount -eq 0) {
+            $allRunning = $false
         }
 
         if ($allRunning) {
@@ -874,7 +894,11 @@ for ($idx = 0; $idx -lt $entries.Count; $idx++) {
 
                 if ($uRes.status -eq "PASS") {
                     # 3. poll status
-                    $sRes = Invoke-ComposeStatusPoll -SkipperExe $skipperAbs -LogDir $entryLogDir -TimeoutSec (Get-StageTimeout "status" $StageTimeoutSec)
+                    $allowExitedList = @()
+                    if ($null -ne $entry.allowExited) {
+                        $allowExitedList = @($entry.allowExited | ForEach-Object { [string]$_ })
+                    }
+                    $sRes = Invoke-ComposeStatusPoll -SkipperExe $skipperAbs -LogDir $entryLogDir -TimeoutSec (Get-StageTimeout "status" $StageTimeoutSec) -AllowExited $allowExitedList
                     $stageMap["status"] = $sRes
                     if ($sRes.panic) { $anyPanic = $true }
                     if ($sRes.status -eq "TIMEOUT") { $anyTimeout = $true }
