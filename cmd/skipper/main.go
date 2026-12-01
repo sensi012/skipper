@@ -147,6 +147,7 @@ func newBuildCmd() *cobra.Command {
 	var composeFiles []string
 	var servicesFilter []string
 	var discoverFlag bool
+	var noCache bool
 	var dryRun bool
 
 	cmd := &cobra.Command{
@@ -161,10 +162,10 @@ func newBuildCmd() *cobra.Command {
 
 			// Determine build mode
 			if len(cleanedCompose) > 0 {
-				return runMultiServiceComposeBuild(cmd, cleanedCompose, false, servicesFilter, imageTag, saveTag, dryRun)
+				return runMultiServiceComposeBuild(cmd, cleanedCompose, false, servicesFilter, imageTag, saveTag, noCache, dryRun)
 			}
 			if discoverFlag {
-				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
+				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, noCache, dryRun)
 			}
 
 			hasExplicitSpec := appConfigFile != "" || fileExists("skipper.yaml") || fileExists("app.yaml")
@@ -172,31 +173,31 @@ func newBuildCmd() *cobra.Command {
 				if len(servicesFilter) > 0 {
 					return fmt.Errorf("--service requires compose or discover mode")
 				}
-				return runSingleServiceBuild(cmd, imageTag, saveTag, dryRun)
+				return runSingleServiceBuild(cmd, imageTag, saveTag, noCache, dryRun)
 			}
 
 			if cfs, err := transpile.FindComposeFiles("."); err == nil {
-				return runMultiServiceComposeBuild(cmd, cfs, true, servicesFilter, imageTag, saveTag, dryRun)
+				return runMultiServiceComposeBuild(cmd, cfs, true, servicesFilter, imageTag, saveTag, noCache, dryRun)
 			}
 
 			// Depth 0: if current directory has a Dockerfile directly (and no --service filter), build it directly.
 			if len(cleanStringSlice(servicesFilter)) == 0 && fileExists("Dockerfile") {
-				return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, dryRun)
+				return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, noCache, dryRun)
 			}
 
 			// Otherwise check subdirectories (depth 1..2); if none exist, fall back to depth 0 language stack detection.
 			builder := newCNBBuilder()
 			ctx := context.Background()
 			if subSvcs, err := builder.DiscoverServices(ctx, ".", 2); err == nil && len(subSvcs) > 0 {
-				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
+				return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, noCache, dryRun)
 			}
 			if len(cleanStringSlice(servicesFilter)) == 0 {
 				if det, err := builder.Detect(ctx, "."); err == nil && det.Runtime != build.RuntimeUnknown {
-					return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, dryRun)
+					return runZeroConfigSingleBuild(cmd, ".", imageTag, saveTag, noCache, dryRun)
 				}
 			}
 
-			return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, dryRun)
+			return runMultiServiceDiscoverBuild(cmd, servicesFilter, imageTag, saveTag, noCache, dryRun)
 		},
 	}
 	cmd.Flags().StringVarP(&imageTag, "tag", "t", "", "Override target OCI image tag (e.g. my-app:v1.0.0)")
@@ -204,6 +205,7 @@ func newBuildCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) for multi-service builds (repeatable)")
 	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Build only specified service(s) in compose or discover mode")
 	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Scan subdirectories (depth 2, falling back to current directory) and build discovered services")
+	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Disable Docker build layer cache (--no-cache)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview detected stack, build commands, and synthesized Dockerfiles without building")
 	return cmd
 }
@@ -213,13 +215,16 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func runSingleServiceBuild(cmd *cobra.Command, imageTag string, saveTag, dryRun bool) error {
+func runSingleServiceBuild(cmd *cobra.Command, imageTag string, saveTag, noCache, dryRun bool) error {
 	spec, err := loadSpec()
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(imageTag) != "" {
 		spec.Image = strings.TrimSpace(imageTag)
+	}
+	if noCache {
+		spec.Build.NoCache = true
 	}
 	builder := newCNBBuilder()
 	ctx := context.Background()
@@ -313,7 +318,7 @@ func runSingleServiceBuild(cmd *cobra.Command, imageTag string, saveTag, dryRun 
 	return nil
 }
 
-func runMultiServiceComposeBuild(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, imageTag string, saveTag, dryRun bool) error {
+func runMultiServiceComposeBuild(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, imageTag string, saveTag, noCache, dryRun bool) error {
 	proj, err := transpile.LoadComposeProjects(composeFiles)
 	if err != nil {
 		return err
@@ -331,6 +336,9 @@ func runMultiServiceComposeBuild(cmd *cobra.Command, composeFiles []string, auto
 	targets := make([]build.ServiceBuildTarget, 0, len(proj.Services))
 	for _, svc := range proj.Services {
 		specCopy := *svc.Spec
+		if noCache {
+			specCopy.Build.NoCache = true
+		}
 		if !svc.HasBuild {
 			targets = append(targets, build.ServiceBuildTarget{
 				Name:       svc.Name,
@@ -359,7 +367,7 @@ func runMultiServiceComposeBuild(cmd *cobra.Command, composeFiles []string, auto
 	return executeMultiServiceBuild(cmd, proj.Name, "compose", targets, servicesFilter, imageTag, saveTag, dryRun, progressOut)
 }
 
-func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, imageTag string, saveTag, dryRun bool) error {
+func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, imageTag string, saveTag, noCache, dryRun bool) error {
 	builder := newCNBBuilder()
 	ctx := context.Background()
 
@@ -398,6 +406,7 @@ func runMultiServiceDiscoverBuild(cmd *cobra.Command, servicesFilter []string, i
 				Image:   fmt.Sprintf("%s:latest", fullName),
 				Build: config.BuildConfig{
 					Context: svc.Path,
+					NoCache: noCache,
 				},
 			},
 		})
@@ -887,13 +896,14 @@ func printComposeStatusTable(out io.Writer, statuses []runtime.ComposeServiceSta
 	}
 }
 
-func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, buildFlag, dryRun bool) error {
+func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, servicesFilter []string, buildFlag, forceRecreate, noCache, dryRun bool) error {
 	proj, selected, err := loadAndValidateComposeServices(composeFiles, servicesFilter)
 	if err != nil {
 		return err
 	}
 	composeLabel := formatComposeFilesDisplay(composeFiles)
 	composeFileJSON := strings.Join(composeFiles, ", ")
+	effectiveRecreate := forceRecreate || noCache
 
 	out := cmd.OutOrStdout()
 	progressOut := out
@@ -906,16 +916,31 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 	}
 
 	if dryRun {
-		args, err := runtime.BuildComposeUpArgs(runtime.ComposeUpOptions{
-			Files:    composeFiles,
-			Services: selected,
-			Build:    buildFlag,
-			Detach:   true,
+		var commands [][]string
+		if noCache {
+			buildArgs, err := runtime.BuildComposeBuildArgs(runtime.ComposeBuildOptions{
+				Files:    composeFiles,
+				Services: selected,
+				NoCache:  true,
+			})
+			if err != nil {
+				return err
+			}
+			commands = append(commands, append([]string{"docker"}, buildArgs...))
+		}
+		upArgs, err := runtime.BuildComposeUpArgs(runtime.ComposeUpOptions{
+			Files:         composeFiles,
+			Services:      selected,
+			Build:         buildFlag && !noCache,
+			ForceRecreate: effectiveRecreate,
+			NoCache:       noCache,
+			Detach:        true,
 		})
 		if err != nil {
 			return err
 		}
-		fullCmd := append([]string{"docker"}, args...)
+		fullCmd := append([]string{"docker"}, upArgs...)
+		commands = append(commands, fullCmd)
 
 		filterSet := make(map[string]bool, len(selected))
 		for _, s := range selected {
@@ -937,8 +962,12 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 				img = fmt.Sprintf("%s-%s:latest", proj.Name, transpile.SanitizeName(svc.Name))
 			}
 			action := "start"
-			if buildFlag && svc.HasBuild {
+			if noCache && svc.HasBuild {
+				action = "rebuild (--no-cache) & recreate"
+			} else if buildFlag && svc.HasBuild {
 				action = "build+start"
+			} else if effectiveRecreate {
+				action = "recreate"
 			}
 			plannedServices = append(plannedServices, plannedComposeSvc{
 				Service: svc.Name,
@@ -960,17 +989,20 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 			enc := json.NewEncoder(out)
 			enc.SetIndent("", "  ")
 			return enc.Encode(map[string]interface{}{
-				"dryRun":   true,
-				"mode":     "compose",
-				"project":  proj.Name,
-				"file":     composeFileJSON,
-				"files":    composeFiles,
-				"status":   "DRY_RUN",
-				"build":    buildFlag,
-				"services": plannedServices,
-				"networks": netNames,
-				"volumes":  volNames,
-				"command":  fullCmd,
+				"dryRun":        true,
+				"mode":          "compose",
+				"project":       proj.Name,
+				"file":          composeFileJSON,
+				"files":         composeFiles,
+				"status":        "DRY_RUN",
+				"build":         buildFlag || noCache,
+				"noCache":       noCache,
+				"forceRecreate": effectiveRecreate,
+				"services":      plannedServices,
+				"networks":      netNames,
+				"volumes":       volNames,
+				"command":       fullCmd,
+				"commands":      commands,
 			})
 		}
 
@@ -991,20 +1023,40 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 				fmt.Fprintf(out, "    - %s\n", v)
 			}
 		}
-		fmt.Fprintf(out, "  Command: %s\n", strings.Join(fullCmd, " "))
+		if len(commands) == 1 {
+			fmt.Fprintf(out, "  Command: %s\n", strings.Join(fullCmd, " "))
+		} else {
+			fmt.Fprintln(out, "  Commands:")
+			for _, c := range commands {
+				fmt.Fprintf(out, "    %s\n", strings.Join(c, " "))
+			}
+		}
 		fmt.Fprintln(out, "No containers or networks were created (--dry-run).")
 		return nil
 	}
 
-	fmt.Fprintf(progressOut, "==> Starting Compose services from '%s' (project: %s)...\n", composeLabel, proj.Name)
-
 	ctx := context.Background()
 	runner := newComposeRunner()
+	if noCache {
+		fmt.Fprintf(progressOut, "==> Rebuilding Compose services without cache from '%s' (project: %s)...\n", composeLabel, proj.Name)
+		if err := runner.Build(ctx, runtime.ComposeBuildOptions{
+			Files:    composeFiles,
+			Services: selected,
+			NoCache:  true,
+		}, progressOut, cmd.ErrOrStderr()); err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintf(progressOut, "==> Starting Compose services from '%s' (project: %s)...\n", composeLabel, proj.Name)
+
 	if err := runner.Up(ctx, runtime.ComposeUpOptions{
-		Files:    composeFiles,
-		Services: selected,
-		Build:    buildFlag,
-		Detach:   true,
+		Files:         composeFiles,
+		Services:      selected,
+		Build:         buildFlag && !noCache,
+		ForceRecreate: effectiveRecreate,
+		NoCache:       noCache,
+		Detach:        true,
 	}, progressOut, cmd.ErrOrStderr()); err != nil {
 		if summary := runner.FormatFailureSummary(ctx, composeFiles, selected); summary != "" {
 			fmt.Fprint(cmd.ErrOrStderr(), summary)
@@ -1257,6 +1309,8 @@ func newUpCmd() *cobra.Command {
 	var composeFiles []string
 	var servicesFilter []string
 	var buildFlag bool
+	var forceRecreate bool
+	var noCache bool
 	var discoverFlag bool
 	var dryRun bool
 
@@ -1272,10 +1326,10 @@ func newUpCmd() *cobra.Command {
 				if targetRuntime != "docker" {
 					return fmt.Errorf("--compose is only supported with the docker runtime")
 				}
-				return runComposeUp(cmd, cleanedCompose, false, servicesFilter, buildFlag, dryRun)
+				return runComposeUp(cmd, cleanedCompose, false, servicesFilter, buildFlag, forceRecreate, noCache, dryRun)
 			}
 			if discoverFlag {
-				return runDiscoverUp(cmd, servicesFilter, buildFlag, dryRun)
+				return runDiscoverUp(cmd, servicesFilter, buildFlag, noCache, dryRun)
 			}
 
 			hasExplicitSpec := appConfigFile != "" || fileExists("skipper.yaml") || fileExists("app.yaml")
@@ -1285,7 +1339,7 @@ func newUpCmd() *cobra.Command {
 				}
 			} else if targetRuntime == "docker" {
 				if cfs, err := transpile.FindComposeFiles("."); err == nil {
-					return runComposeUp(cmd, cfs, true, servicesFilter, buildFlag, dryRun)
+					return runComposeUp(cmd, cfs, true, servicesFilter, buildFlag, forceRecreate, noCache, dryRun)
 				}
 			}
 
@@ -1296,7 +1350,7 @@ func newUpCmd() *cobra.Command {
 			spec, err := loadSpec()
 			if err != nil {
 				if targetRuntime == "docker" && appConfigFile == "" {
-					if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", imageOverride, 0); inferErr == nil {
+					if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", imageOverride, 0, noCache); inferErr == nil {
 						spec = inferred
 						err = nil
 					}
@@ -1427,6 +1481,8 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&composeFiles, "compose", nil, "Path(s) to Docker Compose file(s) for multi-service lifecycle (repeatable)")
 	cmd.Flags().StringSliceVar(&servicesFilter, "service", nil, "Start only specified service(s) in compose or discover mode")
 	cmd.Flags().BoolVar(&buildFlag, "build", false, "Build images before starting containers in compose or discover mode")
+	cmd.Flags().BoolVar(&forceRecreate, "force-recreate", false, "Recreate containers even if configuration and images have not changed")
+	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Rebuild images without Docker cache and recreate containers")
 	cmd.Flags().BoolVar(&discoverFlag, "discover", false, "Discover and start standalone services on a shared Docker network")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview containers, networks, or manifests to be created without executing")
 	return cmd
@@ -1479,7 +1535,7 @@ func newStatusCmd() *cobra.Command {
 				workloadName = args[0]
 			}
 			if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" {
-				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0); inferErr == nil {
+				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0, false); inferErr == nil {
 					workloadName = inferred.Name
 				}
 			}
@@ -2053,7 +2109,7 @@ func newDownCmd() *cobra.Command {
 				workloadName = args[0]
 			}
 			if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" {
-				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0); inferErr == nil {
+				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0, false); inferErr == nil {
 					spec = inferred
 					workloadName = inferred.Name
 				}
@@ -2831,7 +2887,7 @@ func newImportCmd() *cobra.Command {
 }
 
 func newMCPCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Start Skipper Model Context Protocol (MCP) server over stdio for AI agents",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -2839,6 +2895,9 @@ func newMCPCmd() *cobra.Command {
 			return srv.Start(context.Background())
 		},
 	}
+	cmd.AddCommand(newMCPConfigCmd())
+	cmd.AddCommand(newMCPSkillCmd())
+	return cmd
 }
 
 type explainIntentModel struct {

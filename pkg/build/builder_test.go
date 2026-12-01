@@ -700,3 +700,71 @@ func TestCNBBuilderPlanDryRun(t *testing.T) {
 		t.Errorf("expected synthesized Go Dockerfile in plan, got:\n%s", plan.SynthesizedDockerfile)
 	}
 }
+
+func TestCNBBuilderNoCacheFlag(t *testing.T) {
+	containsArg := func(args []string, target string) bool {
+		for _, a := range args {
+			if a == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("dockerfile strategy emits --no-cache in Plan and Build", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM alpine:3.20\n"), 0644)
+
+		var builtArgs []string
+		b := NewCNBBuilderWithRunner(func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			if name == "pack" {
+				return errors.New("no pack")
+			}
+			builtArgs = append([]string{name}, args...)
+			return nil
+		})
+
+		spec := &config.AppSpec{
+			Name:  "web",
+			Build: config.BuildConfig{Context: dir, NoCache: true},
+		}
+		plan, err := b.Plan(context.Background(), spec)
+		if err != nil {
+			t.Fatalf("Plan failed: %v", err)
+		}
+		if !containsArg(plan.Command, "--no-cache") {
+			t.Fatalf("expected --no-cache in Plan.Command, got %v", plan.Command)
+		}
+		if _, err := b.Build(context.Background(), spec, io.Discard); err != nil {
+			t.Fatalf("Build failed: %v", err)
+		}
+		if !containsArg(builtArgs, "--no-cache") {
+			t.Fatalf("expected --no-cache in Build command, got %v", builtArgs)
+		}
+	})
+
+	t.Run("synthesized-dockerfile strategy emits --no-cache", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/nocache\n\ngo 1.25\n"), 0644)
+
+		var builtArgs []string
+		b := NewCNBBuilderWithRunner(func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			if name == "pack" {
+				return errors.New("no pack")
+			}
+			builtArgs = append([]string{name}, args...)
+			return nil
+		})
+
+		spec := &config.AppSpec{
+			Name:  "api",
+			Build: config.BuildConfig{Context: dir, NoCache: true},
+		}
+		if _, err := b.Build(context.Background(), spec, io.Discard); err != nil {
+			t.Fatalf("Build failed: %v", err)
+		}
+		if !containsArg(builtArgs, "--no-cache") {
+			t.Fatalf("expected --no-cache in synthesized Build command, got %v", builtArgs)
+		}
+	})
+}

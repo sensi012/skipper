@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/sensi012/skipper/pkg/diagnostics"
+	"github.com/sensi012/skipper/pkg/opmem"
+	"github.com/sensi012/skipper/pkg/runtime"
 )
 
 const validSkipperYAML = `name: payments-api
@@ -284,19 +288,99 @@ func TestMCPHandleDiagnose(t *testing.T) {
 		}
 	})
 
-	t.Run("missing logs returns tool error", func(t *testing.T) {
+	t.Run("live diagnosis with logs omitted detects ContainerHealthDetector", func(t *testing.T) {
+		origEngine := newMCPDiagEngine
+		t.Cleanup(func() { newMCPDiagEngine = origEngine })
+		newMCPDiagEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+			eng := diagnostics.NewContextGroundedEngine(ledger)
+			eng.SetExecCommand(mockMCPExecCommand)
+			return eng
+		}
+
 		req := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
 				Name:      "skipper_diagnose",
-				Arguments: map[string]interface{}{"workload": "cart-service"},
+				Arguments: map[string]interface{}{"workload": "unhealthy-api"},
 			},
 		}
 		res, err := handleDiagnose(context.Background(), req)
 		if err != nil {
 			t.Fatalf("unexpected protocol error: %v", err)
 		}
-		if !res.IsError || !strings.Contains(extractText(t, res), "invalid logs parameter") {
-			t.Fatalf("expected invalid logs parameter error, got: %+v", res)
+		if res.IsError {
+			t.Fatalf("unexpected tool error: %s", extractText(t, res))
+		}
+		text := extractText(t, res)
+		if !strings.Contains(text, "ContainerHealthDetector") {
+			t.Fatalf("expected ContainerHealthDetector finding, got:\n%s", text)
+		}
+	})
+
+	t.Run("live diagnosis with empty workload diagnoses Compose stack", func(t *testing.T) {
+		origEngine := newMCPDiagEngine
+		origRunner := newMCPComposeRunner
+		t.Cleanup(func() {
+			newMCPDiagEngine = origEngine
+			newMCPComposeRunner = origRunner
+		})
+		newMCPDiagEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+			eng := diagnostics.NewContextGroundedEngine(ledger)
+			eng.SetExecCommand(mockMCPExecCommand)
+			return eng
+		}
+		newMCPComposeRunner = func() *runtime.ComposeRunner {
+			return runtime.NewComposeRunnerWithExec(mockMCPExecCommand)
+		}
+
+		dir := t.TempDir()
+		composeYAML := "services:\n  api:\n    image: nginx:1.25\n  db:\n    image: postgres:16\n"
+		composePath := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composePath, []byte(composeYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		req := mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "skipper_diagnose",
+				Arguments: map[string]interface{}{
+					"workdir": dir,
+				},
+			},
+		}
+		res, err := handleDiagnose(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("unexpected tool error: %s", extractText(t, res))
+		}
+		text := extractText(t, res)
+		if !strings.Contains(text, "ContainerHealthDetector") || !strings.Contains(text, "OOMKilledDetector") {
+			t.Fatalf("expected findings for both Compose containers, got:\n%s", text)
+		}
+	})
+
+	t.Run("missing container returns tool error", func(t *testing.T) {
+		origEngine := newMCPDiagEngine
+		t.Cleanup(func() { newMCPDiagEngine = origEngine })
+		newMCPDiagEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+			eng := diagnostics.NewContextGroundedEngine(ledger)
+			eng.SetExecCommand(mockMCPExecCommand)
+			return eng
+		}
+
+		req := mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "skipper_diagnose",
+				Arguments: map[string]interface{}{"workload": "missing-container"},
+			},
+		}
+		res, err := handleDiagnose(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected protocol error: %v", err)
+		}
+		if !res.IsError || !strings.Contains(extractText(t, res), "not found") {
+			t.Fatalf("expected container not found error, got: %+v", res)
 		}
 	})
 }
@@ -525,18 +609,63 @@ func TestMCPHandleInvestigateIncident(t *testing.T) {
 		}
 	})
 
-	t.Run("missing parameters return tool errors", func(t *testing.T) {
+	t.Run("investigates live Docker container when logs are omitted", func(t *testing.T) {
+		origEngine := newMCPDiagEngine
+		t.Cleanup(func() { newMCPDiagEngine = origEngine })
+		newMCPDiagEngine = func(ledger *opmem.OperationalMemoryLedger) *diagnostics.ContextGroundedEngine {
+			eng := diagnostics.NewContextGroundedEngine(ledger)
+			eng.SetExecCommand(mockMCPExecCommand)
+			return eng
+		}
+
+		// Seed a rollback mutation for unhealthy-api
+		_, _ = handleRollback(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name:      "skipper_rollback",
+				Arguments: map[string]interface{}{"workload": "unhealthy-api", "revision": "v2.0.1", "reason": "probe failing"},
+			},
+		})
+
+		req := mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "skipper_investigate_incident",
+				Arguments: map[string]interface{}{
+					"workload":      "unhealthy-api",
+					"runtime":       "docker",
+					"windowMinutes": 30,
+				},
+			},
+		}
+		res, err := handleInvestigateIncident(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("unexpected tool error: %s", extractText(t, res))
+		}
+		var report IncidentReport
+		if err := json.Unmarshal([]byte(extractText(t, res)), &report); err != nil {
+			t.Fatalf("invalid JSON response: %v", err)
+		}
+		if report.Workload != "unhealthy-api" || report.Severity != "CRITICAL" {
+			t.Fatalf("expected CRITICAL incident for unhealthy-api, got: %+v", report)
+		}
+		if len(report.Findings) == 0 || report.Findings[0].DetectorName != "ContainerHealthDetector" {
+			t.Fatalf("expected ContainerHealthDetector finding, got: %+v", report.Findings)
+		}
+		for _, ev := range report.Timeline {
+			if ev.Type == "SYSTEM_SIGNAL" {
+				t.Fatalf("expected SYSTEM_SIGNAL echoes filtered from timeline, got: %+v", report.Timeline)
+			}
+		}
+	})
+
+	t.Run("missing workload with logs returns tool error", func(t *testing.T) {
 		res, _ := handleInvestigateIncident(context.Background(), mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Arguments: map[string]interface{}{"logs": "err"}},
 		})
 		if !res.IsError {
 			t.Fatal("expected error for missing workload")
-		}
-		res, _ = handleInvestigateIncident(context.Background(), mcp.CallToolRequest{
-			Params: mcp.CallToolParams{Arguments: map[string]interface{}{"workload": "svc"}},
-		})
-		if !res.IsError {
-			t.Fatal("expected error for missing logs")
 		}
 	})
 }
@@ -861,4 +990,81 @@ func TestMCPConcurrentToolCalls(t *testing.T) {
 	for err := range errCh {
 		t.Error(err)
 	}
+}
+
+func TestEmbeddedSkillParity(t *testing.T) {
+	diskBytes, err := os.ReadFile(filepath.Join("..", "..", "docs", "skills", "skipper", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("failed to read docs/skills/skipper/SKILL.md: %v", err)
+	}
+	if EmbeddedSkillMarkdown == "" {
+		t.Fatal("EmbeddedSkillMarkdown must not be empty")
+	}
+	if EmbeddedSkillMarkdown != string(diskBytes) {
+		t.Fatalf("EmbeddedSkillMarkdown does not match docs/skills/skipper/SKILL.md byte-for-byte")
+	}
+}
+
+func mockMCPExecCommand(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cs := []string{"-test.run=TestMCPHelperProcess", "--", name}
+	cs = append(cs, arg...)
+	cmd := exec.CommandContext(ctx, os.Args[0], cs...)
+	cmd.Env = append(os.Environ(), "GO_WANT_MCP_HELPER=1")
+	return cmd
+}
+
+func TestMCPHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_MCP_HELPER") != "1" {
+		return
+	}
+	args := os.Args
+	sep := -1
+	for i, a := range args {
+		if a == "--" {
+			sep = i
+			break
+		}
+	}
+	if sep == -1 || sep+1 >= len(args) {
+		os.Exit(2)
+	}
+	cmdArgs := args[sep+1:] // [binary, subcommand...]
+	if len(cmdArgs) < 2 || cmdArgs[0] != "docker" {
+		os.Exit(2)
+	}
+
+	// Handle `docker compose ... ps -a --format json`
+	if cmdArgs[1] == "compose" {
+		for _, a := range cmdArgs {
+			if a == "ps" {
+				fmt.Fprintln(os.Stdout, `{"Name":"demo-api-1","Service":"api","Image":"nginx:1.25","State":"running","Health":"unhealthy"}`)
+				fmt.Fprintln(os.Stdout, `{"Name":"demo-db-1","Service":"db","Image":"postgres:16","State":"exited","Health":""}`)
+				os.Exit(0)
+			}
+		}
+		os.Exit(0)
+	}
+
+	// Handle `docker inspect <container>`
+	if cmdArgs[1] == "inspect" && len(cmdArgs) >= 3 {
+		target := cmdArgs[2]
+		switch target {
+		case "missing-container":
+			fmt.Fprintf(os.Stderr, "Error: No such container: %s\n", target)
+			os.Exit(1)
+		case "unhealthy-api", "demo-api-1":
+			fmt.Fprintf(os.Stdout, `[{"Name":"/%s","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host: Connection refused"}]}}}]`, target)
+			os.Exit(0)
+		case "demo-db-1":
+			fmt.Fprintf(os.Stdout, `[{"Name":"/%s","State":{"Status":"exited","Running":false,"OOMKilled":true,"ExitCode":137}}]`, target)
+			os.Exit(0)
+		}
+	}
+
+	// Handle `docker logs ...`
+	if cmdArgs[1] == "logs" {
+		os.Exit(0)
+	}
+
+	os.Exit(1)
 }

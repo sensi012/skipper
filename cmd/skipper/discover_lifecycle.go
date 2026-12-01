@@ -43,7 +43,7 @@ func defaultPortForRuntime(rt build.LanguageRuntime) int {
 	}
 }
 
-func inferZeroConfigSpec(ctx context.Context, dir, nameOverride, imageOverride string, hostPort int) (*config.AppSpec, error) {
+func inferZeroConfigSpec(ctx context.Context, dir, nameOverride, imageOverride string, hostPort int, noCache bool) (*config.AppSpec, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = "."
 	}
@@ -83,6 +83,7 @@ func inferZeroConfigSpec(ctx context.Context, dir, nameOverride, imageOverride s
 		Image:       image,
 		Build: config.BuildConfig{
 			Context: dir,
+			NoCache: noCache,
 		},
 		Endpoints: []config.EndpointConfig{
 			{
@@ -96,12 +97,12 @@ func inferZeroConfigSpec(ctx context.Context, dir, nameOverride, imageOverride s
 	}, nil
 }
 
-func runZeroConfigSingleBuild(cmd *cobra.Command, dir, imageTag string, saveTag, dryRun bool) error {
+func runZeroConfigSingleBuild(cmd *cobra.Command, dir, imageTag string, saveTag, noCache, dryRun bool) error {
 	if saveTag {
 		return fmt.Errorf("--save requires skipper.yaml; run 'skipper init' first")
 	}
 	ctx := context.Background()
-	spec, err := inferZeroConfigSpec(ctx, dir, "", imageTag, 0)
+	spec, err := inferZeroConfigSpec(ctx, dir, "", imageTag, 0, noCache)
 	if err != nil {
 		return err
 	}
@@ -222,7 +223,7 @@ func resolveDiscoveredServiceTargets(ctx context.Context, servicesFilter []strin
 		}
 		usedPorts[hostPort] = true
 
-		spec, err := inferZeroConfigSpec(ctx, svc.Path, fullName, fmt.Sprintf("%s:latest", fullName), hostPort)
+		spec, err := inferZeroConfigSpec(ctx, svc.Path, fullName, fmt.Sprintf("%s:latest", fullName), hostPort, false)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -255,7 +256,7 @@ func resolveDiscoveredServiceTargets(ctx context.Context, servicesFilter []strin
 	return projectName, targets, isRoot, nil
 }
 
-func runDiscoverUp(cmd *cobra.Command, servicesFilter []string, buildFlag, dryRun bool) error {
+func runDiscoverUp(cmd *cobra.Command, servicesFilter []string, buildFlag, noCache, dryRun bool) error {
 	if targetRuntime != "docker" {
 		return fmt.Errorf("--discover is only supported with the docker runtime")
 	}
@@ -263,6 +264,11 @@ func runDiscoverUp(cmd *cobra.Command, servicesFilter []string, buildFlag, dryRu
 	projectName, targets, _, err := resolveDiscoveredServiceTargets(ctx, servicesFilter)
 	if err != nil {
 		return err
+	}
+	if noCache {
+		for _, t := range targets {
+			t.Spec.Build.NoCache = true
+		}
 	}
 
 	out := cmd.OutOrStdout()
@@ -334,7 +340,7 @@ func runDiscoverUp(cmd *cobra.Command, servicesFilter []string, buildFlag, dryRu
 		return nil
 	}
 
-	if buildFlag {
+	if buildFlag || noCache {
 		builder := newCNBBuilder()
 		buildTargets := make([]build.ServiceBuildTarget, 0, len(targets))
 		for _, t := range targets {

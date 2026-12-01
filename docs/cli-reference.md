@@ -92,6 +92,7 @@ Builds OCI-compliant container images using automatic mode resolution across sin
 - `--service <name[,name...]>` — Filter to specific service(s) in compose or discover mode (repeatable or comma-separated)
 - `-t`, `--tag <image:tag>` — Override target OCI image tag (single-service builds or when filtered to 1 service via `--service`)
 - `--save` — Persist the built image tag into `skipper.yaml` (single-service mode only)
+- `--no-cache` — Disable Docker build layer cache (`--no-cache`)
 - `--dry-run` — Preview detected stack, build commands, and synthesized Dockerfiles without building or writing files
 - Supports global `--format json` (single-service emits `{"service","image","status","saved"}`; multi-service emits `{"project","mode","results":[...]}`; build logs route to stderr in JSON mode)
 
@@ -136,6 +137,8 @@ Starts a single-service workload (`-r docker` or `-r kubernetes`) or a multi-ser
 - `--compose <path>` — Path(s) to Docker Compose file(s) for multi-service startup (repeatable; when omitted, auto-detects `COMPOSE_FILE` or base + `docker-compose.override.yml` / `compose.override.yaml`)
 - `--service <name[,name...]>` — Filter to specific Compose or discovered service(s) (repeatable or comma-separated)
 - `--build` — Rebuild images before starting containers in Compose or `--discover` mode
+- `--no-cache` — Disable build cache when rebuilding images (`--build`)
+- `--force-recreate` — Force container recreation even if configuration and image have not changed
 - `--discover` — Discover and start standalone services (depth `1..2`, falling back to depth `0`) on a shared `<project>-net` Docker network
 - `--dry-run` — Preview containers, networks, volumes, or Kubernetes manifests that would be created without executing
 - Supports global `--format json` (routes progress to stderr; Compose mode emits `{"mode":"compose","project":"...","file":"...","files":[...],"services":[...]}`)
@@ -599,7 +602,7 @@ $ skipper rollback payment-api --dry-run -f json
 ```
 
 ### `skipper mcp`
-Launches an official Model Context Protocol (MCP) server over standard I/O (`stdio`), allowing AI agents (Claude Desktop, Cursor, Antigravity, Windsurf) to invoke **10 built-in Skipper operational tools** with panic recovery, 256 KiB output bounding, and strict stdout JSON-RPC 2.0 framing:
+Launches an official Model Context Protocol (MCP) server over standard I/O (`stdio`), allowing AI agents (OpenCode, Claude Desktop, Cursor, Antigravity, Windsurf) to invoke **10 built-in Skipper operational tools** with panic recovery, 256 KiB output bounding, and strict stdout JSON-RPC 2.0 framing:
 
 | # | Tool Name | Parameters | Description |
 | :--- | :--- | :--- | :--- |
@@ -607,17 +610,24 @@ Launches an official Model Context Protocol (MCP) server over standard I/O (`std
 | 2 | `skipper_init` | `name`, `port` | Inspects the project and generates a hardened `skipper.yaml` |
 | 3 | `skipper_policy_check` | `configPath` | Validates `skipper.yaml` against compliance and security policies |
 | 4 | `skipper_manifest` | `configPath`, `namespace` | Compiles `skipper.yaml` into hardened Kubernetes YAML manifests |
-| 5 | `skipper_diagnose` | `workload`*, `logs`* | Runs the 8-detector deterministic matrix on workload logs |
+| 5 | `skipper_diagnose` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir` | Runs the 8-detector deterministic matrix on workload logs (auto-detects live logs/workload when omitted) |
 | 6 | `skipper_rightsize` | `configPath`, `namespace`, `prometheusUrl`, `useKubectlTop` | Analyzes CPU/memory allocations vs live/baseline P95 usage for FinOps savings |
 | 7 | `skipper_rollback` | `workload`*, `revision`, `reason`, `namespace`, `context`, `dryRun` | Executes or dry-runs `kubectl rollout undo` and records the mutation in operational memory |
-| 8 | `skipper_investigate_incident` | `workload`*, `logs`*, `namespace`, `windowMinutes` | Correlates operational memory timeline + debug sessions with 8-detector diagnostics into a unified incident report |
+| 8 | `skipper_investigate_incident` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir`, `windowMinutes` | Correlates operational memory timeline + debug sessions with 8-detector diagnostics into a unified incident report |
 | 9 | `skipper_sbom` | `target`, `format`, `outputPath` | Generates a CycloneDX 1.5 or SPDX 2.3 SBOM for a directory or OCI image |
 | 10 | `skipper_drift_check` | `desiredYaml`, `liveYaml`, `configPath`, `namespace`, `context` | Detects configuration drift between desired/live YAML or against a live cluster context |
 
-*\* Required parameters.*
+*\* Required parameters. `workload` and `logs` are optional on `skipper_diagnose` and `skipper_investigate_incident` (with optional `runtime`, `namespace`, `composeFiles`, and `workdir`).*
+
+#### Subcommands
+- `skipper mcp config --client opencode|claude|cursor|windsurf|antigravity [--binary <path>] [--write] [--out <path>]` — Prints or merges the Skipper MCP client configuration (`opencode.json`, `.mcp.json`, `.cursor/mcp.json`, or custom `--out` path) without overwriting other configured servers.
+- `skipper mcp skill [--out <path>]` — Prints or exports the embedded `SKILL.md` guide for AI coding agents.
 
 ```bash
 $ skipper mcp
+$ skipper mcp config --client opencode --write
+$ skipper mcp config --client cursor --write
+$ skipper mcp skill --out .opencode/skills/skipper/SKILL.md
 ```
 
 ### `skipper explain`
