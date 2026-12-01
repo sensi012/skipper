@@ -130,7 +130,7 @@ type CrashLoopDetector struct{}
 
 func (d *CrashLoopDetector) Name() string { return "CrashLoopDetector" }
 func (d *CrashLoopDetector) Evaluate(ctx context.Context, ns, workload, logs string) (*DiagnosticFinding, error) {
-	if strings.Contains(logs, "CrashLoopBackOff") || strings.Contains(logs, "panic:") || strings.Contains(logs, "SIGSEGV") {
+	if strings.Contains(logs, "CrashLoopBackOff") || strings.Contains(logs, "panic:") || strings.Contains(logs, "SIGSEGV") || strings.Contains(strings.ToLower(logs), "[nodemon] app crashed") {
 		return &DiagnosticFinding{
 			DetectorName:   d.Name(),
 			Severity:       SeverityCritical,
@@ -364,6 +364,61 @@ func (e *ContextGroundedEngine) recordFindingEvent(workload string, f Diagnostic
 	})
 }
 
+var appCrashIndicators = []string{
+	"[nodemon] app crashed",
+	"error:",
+	"typeerror:",
+	"referenceerror:",
+	"syntaxerror:",
+	"cannot find module",
+	"module_not_found",
+	"eaddrinuse",
+	"traceback (most recent call last):",
+	"modulenotfounderror:",
+	"panic:",
+	"fatal:",
+}
+
+// ExtractAppCrashLines scans container logs for watched-process and startup crash indicators,
+// returning up to 5 deduplicated, trimmed lines (max 240 characters each).
+func ExtractAppCrashLines(logs string) []string {
+	if strings.TrimSpace(logs) == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(logs, "\r\n", "\n"), "\n")
+	seen := make(map[string]struct{}, 5)
+	out := make([]string, 0, 5)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		matched := false
+		for _, ind := range appCrashIndicators {
+			if strings.Contains(lower, ind) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if len(trimmed) > 240 {
+			trimmed = trimmed[:237] + "..."
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+		if len(out) >= 5 {
+			break
+		}
+	}
+	return out
+}
+
 func evaluateDockerContainerState(workload string, state dockerContainerState, tailLogs string) []DiagnosticFinding {
 	var findings []DiagnosticFinding
 	now := time.Now()
@@ -395,9 +450,25 @@ func evaluateDockerContainerState(workload string, state dockerContainerState, t
 
 			rootCause := fmt.Sprintf("Docker container healthcheck is %s (failing streak: %d).", hStatus, state.Health.FailingStreak)
 			suggestedFix := "Inspect the container's HEALTHCHECK command, exposed port, and application readiness endpoint."
-			if state.Running && strings.Contains(strings.ToLower(lastOut), "connection refused") {
-				rootCause = "Container healthcheck probe is failing with 'Connection refused' while the container process is running."
-				suggestedFix = "Verify the healthcheck port matches the listener port, and check IPv4 (127.0.0.1 / 0.0.0.0) vs IPv6 (localhost -> ::1) binding (e.g., BusyBox wget to localhost may hit ::1 when nginx listens only on IPv4)."
+			if state.Running {
+				if crashLines := ExtractAppCrashLines(tailLogs); len(crashLines) > 0 {
+					rootCause = "Application crashed inside a running container (e.g. a file watcher like nodemon kept the container alive), preventing the healthcheck port from binding."
+					limit := len(crashLines)
+					if limit > 3 {
+						limit = 3
+					}
+					for _, line := range crashLines[:limit] {
+						evidence = append(evidence, "Application crash in logs: "+line)
+					}
+					suggestedFix = "Fix the application startup crash shown in container logs (e.g., missing dependency or runtime config) and rebuild/restart the service."
+				} else if strings.Contains(strings.ToLower(lastOut), "connection refused") {
+					rootCause = "Container healthcheck probe is failing with 'Connection refused' while the container process is running."
+					if strings.Contains(lastOut, "127.0.0.1") {
+						suggestedFix = "Container is running but port refused connections on 127.0.0.1 — verify the server is listening on the expected port and has finished starting."
+					} else {
+						suggestedFix = "Verify the healthcheck port matches the listener port, and check IPv4 (127.0.0.1 / 0.0.0.0) vs IPv6 (localhost -> ::1) binding (e.g., BusyBox wget to localhost may hit ::1 when nginx listens only on IPv4)."
+					}
+				}
 			}
 
 			findings = append(findings, DiagnosticFinding{
@@ -484,6 +555,19 @@ func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload
 		runtimeMode = "kubernetes"
 	}
 
+	// Query recent operational mutations BEFORE recording new SYSTEM_SIGNAL events
+	// so diagnostic findings do not echo themselves as causal mutations.
+	var timeline []opmem.CausalEvent
+	if e.Ledger != nil {
+		if rawTimeline, qErr := e.Ledger.QueryTimeline(workload, 1*time.Hour); qErr == nil {
+			for _, ev := range rawTimeline {
+				if strings.EqualFold(ev.Type, "MUTATION") {
+					timeline = append(timeline, ev)
+				}
+			}
+		}
+	}
+
 	var tailLogs string
 	var stateFindings []DiagnosticFinding
 
@@ -531,12 +615,6 @@ func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload
 			return nil, fmt.Errorf("kubernetes workload %q in namespace %q not found or unreachable: %w", workload, ns, err)
 		}
 		tailLogs = string(out)
-	}
-
-	// 2. Query recent operational changes
-	var timeline []opmem.CausalEvent
-	if e.Ledger != nil {
-		timeline, _ = e.Ledger.QueryTimeline(workload, 1*time.Hour)
 	}
 
 	// 3. Evaluate deterministic log matrix and merge without duplicating state detectors

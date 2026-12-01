@@ -276,3 +276,114 @@ func TestComposeRunner_FormatFailureSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeRunner_FormatFailureSummary_AppCrashAnd127(t *testing.T) {
+	t.Run("unhealthy running container with app crash prints crash lines instead of IPv4/IPv6 hint", func(t *testing.T) {
+		psJSON := `[{"Name":"app-api-1","Service":"api","Image":"app-api","State":"running","Status":"Up 1 minute (unhealthy)","Health":"unhealthy"}]`
+		inspectJSON := `[{"State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host (127.0.0.1): Connection refused\n"}]}}}]`
+		crashLogs := "[nodemon] app crashed - waiting for file changes\nError: Cannot find module 'pg'\nTypeError: undefined\nFatal: aborted\n"
+
+		var calls [][]string
+		runner := NewComposeRunnerWithExec(makeFakeExec([]fakeStep{
+			{stdout: psJSON, exitCode: 0},
+			{stdout: inspectJSON, exitCode: 0},
+			{stdout: crashLogs, exitCode: 0},
+		}, &calls))
+
+		summary := runner.FormatFailureSummary(context.Background(), []string{"docker-compose.yml"}, nil)
+		for _, want := range []string{
+			"Application crash in logs: [nodemon] app crashed",
+			"Application crash in logs: Error: Cannot find module 'pg'",
+			"Application crash in logs: TypeError: undefined",
+			"Process watcher (e.g., nodemon) kept the container running",
+		} {
+			if !strings.Contains(summary, want) {
+				t.Errorf("expected summary to contain %q, got:\n%s", want, summary)
+			}
+		}
+		if strings.Contains(summary, "Application crash in logs: Fatal: aborted") {
+			t.Errorf("expected crash lines capped at 3, got:\n%s", summary)
+		}
+		if strings.Contains(summary, "IPv6") || strings.Contains(summary, "IPv4") {
+			t.Errorf("did not expect IPv4/IPv6 hint when app crashed, got:\n%s", summary)
+		}
+	})
+
+	t.Run("connection refused on 127.0.0.1 without crash logs omits IPv4/IPv6 hint", func(t *testing.T) {
+		psJSON := `[{"Name":"app-api-1","Service":"api","Image":"app-api","State":"running","Status":"Up 1 minute (unhealthy)","Health":"unhealthy"}]`
+		inspectJSON := `[{"State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":2,"Log":[{"ExitCode":1,"Output":"connect to 127.0.0.1:8080: Connection refused\n"}]}}}]`
+
+		runner := NewComposeRunnerWithExec(makeFakeExec([]fakeStep{
+			{stdout: psJSON, exitCode: 0},
+			{stdout: inspectJSON, exitCode: 0},
+			{stdout: "server starting...\n", exitCode: 0},
+		}, nil))
+
+		summary := runner.FormatFailureSummary(context.Background(), []string{"docker-compose.yml"}, nil)
+		if strings.Contains(summary, "IPv6") || strings.Contains(summary, "IPv4") {
+			t.Errorf("did not expect IPv4/IPv6 hint when output already has 127.0.0.1, got:\n%s", summary)
+		}
+	})
+}
+
+func TestComposeBuildAndNoCacheArgs(t *testing.T) {
+	t.Run("BuildComposeUpArgs ForceRecreate and NoCache", func(t *testing.T) {
+		args, err := BuildComposeUpArgs(ComposeUpOptions{
+			File:          "docker-compose.yml",
+			Services:      []string{"api"},
+			Build:         true,
+			NoCache:       true,
+			ForceRecreate: false,
+			Detach:        true,
+		})
+		if err != nil {
+			t.Fatalf("BuildComposeUpArgs failed: %v", err)
+		}
+		want := []string{"compose", "-f", "docker-compose.yml", "up", "-d", "--force-recreate", "api"}
+		if !reflect.DeepEqual(args, want) {
+			t.Fatalf("got %v, want %v", args, want)
+		}
+
+		recreateOnly, err := BuildComposeUpArgs(ComposeUpOptions{
+			File:          "docker-compose.yml",
+			ForceRecreate: true,
+			Detach:        true,
+		})
+		if err != nil {
+			t.Fatalf("BuildComposeUpArgs failed: %v", err)
+		}
+		wantRecreate := []string{"compose", "-f", "docker-compose.yml", "up", "-d", "--force-recreate"}
+		if !reflect.DeepEqual(recreateOnly, wantRecreate) {
+			t.Fatalf("got %v, want %v", recreateOnly, wantRecreate)
+		}
+	})
+
+	t.Run("BuildComposeBuildArgs and Runner.Build", func(t *testing.T) {
+		var calls [][]string
+		runner := NewComposeRunnerWithExec(makeFakeExec([]fakeStep{{stdout: "built\n", exitCode: 0}}, &calls))
+
+		err := runner.Build(context.Background(), ComposeBuildOptions{
+			Files:    []string{"docker-compose.yml", "docker-compose.override.yml"},
+			Services: []string{"api", "web"},
+			NoCache:  true,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("Build failed: %v", err)
+		}
+		want := []string{"docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.override.yml", "build", "--no-cache", "api", "web"}
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
+			t.Fatalf("got %v, want %v", calls, want)
+		}
+
+		noFlagArgs, err := BuildComposeBuildArgs(ComposeBuildOptions{
+			File: "docker-compose.yml",
+		})
+		if err != nil {
+			t.Fatalf("BuildComposeBuildArgs failed: %v", err)
+		}
+		wantNoFlag := []string{"compose", "-f", "docker-compose.yml", "build"}
+		if !reflect.DeepEqual(noFlagArgs, wantNoFlag) {
+			t.Fatalf("got %v, want %v", noFlagArgs, wantNoFlag)
+		}
+	})
+}

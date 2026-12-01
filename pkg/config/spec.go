@@ -24,6 +24,7 @@ type BuildConfig struct {
 	Dockerfile string            `yaml:"dockerfile,omitempty" json:"dockerfile,omitempty"`
 	Args       map[string]string `yaml:"args,omitempty" json:"args,omitempty"`
 	Target     string            `yaml:"target,omitempty" json:"target,omitempty"`
+	NoCache    bool              `yaml:"noCache,omitempty" json:"noCache,omitempty"`
 }
 
 type RuntimeConfig struct {

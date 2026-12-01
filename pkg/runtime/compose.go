@@ -13,11 +13,21 @@ import (
 
 // ComposeUpOptions configures a `docker compose up` invocation.
 type ComposeUpOptions struct {
+	File          string
+	Files         []string
+	Services      []string
+	Build         bool
+	NoCache       bool
+	ForceRecreate bool
+	Detach        bool
+}
+
+// ComposeBuildOptions configures a `docker compose build` invocation.
+type ComposeBuildOptions struct {
 	File     string
 	Files    []string
 	Services []string
-	Build    bool
-	Detach   bool
+	NoCache  bool
 }
 
 // ComposeDownOptions configures a `docker compose down` invocation.
@@ -149,11 +159,54 @@ func BuildComposeUpArgs(opts ComposeUpOptions) ([]string, error) {
 	if opts.Detach {
 		args = append(args, "-d")
 	}
-	if opts.Build {
+	if opts.Build && !opts.NoCache {
 		args = append(args, "--build")
+	}
+	if opts.ForceRecreate || opts.NoCache {
+		args = append(args, "--force-recreate")
 	}
 	args = append(args, services...)
 	return args, nil
+}
+
+// BuildComposeBuildArgs validates options and constructs the `docker compose build` argument list.
+func BuildComposeBuildArgs(opts ComposeBuildOptions) ([]string, error) {
+	files, err := resolveComposeFiles(opts.File, opts.Files)
+	if err != nil {
+		return nil, err
+	}
+	services, err := validateComposeServices(opts.Services)
+	if err != nil {
+		return nil, err
+	}
+	args := append(composeBaseArgs(files), "build")
+	if opts.NoCache {
+		args = append(args, "--no-cache")
+	}
+	args = append(args, services...)
+	return args, nil
+}
+
+// Build builds or rebuilds Compose services via `docker compose -f ... build`.
+func (r *ComposeRunner) Build(ctx context.Context, opts ComposeBuildOptions, out, errOut io.Writer) error {
+	args, err := BuildComposeBuildArgs(opts)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
+	cmd := r.command(ctx, "docker", args...)
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("docker compose build failed: %w", err)
+	}
+	return nil
 }
 
 // Up launches services defined in the Compose file(s) via `docker compose -f ... up`.
@@ -389,8 +442,23 @@ func (r *ComposeRunner) FormatFailureSummary(ctx context.Context, files []string
 				if lastOut != "" {
 					fmt.Fprintf(&b, "    Last healthcheck output: %s\n", lastOut)
 				}
-				if cs.Running && strings.Contains(strings.ToLower(lastOut), "connection refused") {
-					b.WriteString("    Hint: Container is running while healthcheck got 'Connection refused' — check port or IPv4 (127.0.0.1) vs IPv6 (localhost -> ::1) listener binding.\n")
+				if cs.Running {
+					var crashLines []string
+					if logOut, err := r.command(ctx, "docker", "logs", "--tail", "40", st.Name).CombinedOutput(); err == nil {
+						crashLines = extractComposeAppCrashLines(string(logOut))
+					}
+					if len(crashLines) > 0 {
+						limit := len(crashLines)
+						if limit > 3 {
+							limit = 3
+						}
+						for _, line := range crashLines[:limit] {
+							fmt.Fprintf(&b, "    Application crash in logs: %s\n", line)
+						}
+						b.WriteString("    Hint: Process watcher (e.g., nodemon) kept the container running after the app crashed; fix the error above.\n")
+					} else if strings.Contains(strings.ToLower(lastOut), "connection refused") && !strings.Contains(lastOut, "127.0.0.1") {
+						b.WriteString("    Hint: Container is running while healthcheck got 'Connection refused' — check port or IPv4 (127.0.0.1) vs IPv6 (localhost -> ::1) listener binding.\n")
+					}
 				}
 				continue
 			}
@@ -425,6 +493,58 @@ func (r *ComposeRunner) FormatFailureSummary(ctx context.Context, files []string
 		fmt.Fprintf(&b, "  Run 'skipper diagnose %s' for full root-cause analysis.\n", primaryHintTarget)
 	}
 	return b.String()
+}
+
+var composeCrashIndicators = []string{
+	"[nodemon] app crashed",
+	"error:",
+	"typeerror:",
+	"referenceerror:",
+	"syntaxerror:",
+	"cannot find module",
+	"module_not_found",
+	"eaddrinuse",
+	"traceback",
+	"panic:",
+	"fatal:",
+}
+
+func extractComposeAppCrashLines(logs string) []string {
+	if strings.TrimSpace(logs) == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(logs, "\r\n", "\n"), "\n")
+	seen := make(map[string]struct{}, 5)
+	out := make([]string, 0, 5)
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		matched := false
+		for _, ind := range composeCrashIndicators {
+			if strings.Contains(lower, ind) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if len(trimmed) > 240 {
+			trimmed = trimmed[:237] + "..."
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+		if len(out) >= 5 {
+			break
+		}
+	}
+	return out
 }
 
 func parseComposePSJSON(raw string) ([]ComposeServiceStatus, error) {

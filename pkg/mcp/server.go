@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +22,10 @@ import (
 	"github.com/sensi012/skipper/pkg/governance"
 	"github.com/sensi012/skipper/pkg/opmem"
 	"github.com/sensi012/skipper/pkg/rollout"
+	"github.com/sensi012/skipper/pkg/runtime"
 	"github.com/sensi012/skipper/pkg/security"
 	"github.com/sensi012/skipper/pkg/synthesizer"
+	"github.com/sensi012/skipper/pkg/transpile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -34,6 +37,11 @@ const (
 )
 
 var mcpLedgerMu sync.Mutex
+
+var (
+	newMCPDiagEngine    = diagnostics.NewContextGroundedEngine
+	newMCPComposeRunner = runtime.NewComposeRunner
+)
 
 type MCPServer struct {
 	srv *server.MCPServer
@@ -73,9 +81,13 @@ func NewMCPServer() *MCPServer {
 
 	// 5. Tool: skipper_diagnose
 	diagnoseTool := mcp.NewTool("skipper_diagnose",
-		mcp.WithDescription("Runs the 8-detector deterministic matrix on workload logs to identify root cause (OOM, CrashLoop, probe fail, etc.)"),
-		mcp.WithString("workload", mcp.Required(), mcp.Description("Workload name to diagnose")),
-		mcp.WithString("logs", mcp.Required(), mcp.Description("Recent container logs or events")),
+		mcp.WithDescription("Runs deterministic diagnostics on live Docker/Compose/Kubernetes workloads (when logs are omitted) or on provided logs via the 8-detector matrix"),
+		mcp.WithString("workload", mcp.Description("Workload, service, or container name to diagnose (optional when diagnosing a Compose stack)")),
+		mcp.WithString("logs", mcp.Description("Optional recent container logs or events (omit for live runtime inspection)")),
+		mcp.WithString("runtime", mcp.Description("Target runtime for live inspection: docker or kubernetes (default: docker)")),
+		mcp.WithString("namespace", mcp.Description("Target Kubernetes namespace (default: default)")),
+		mcp.WithString("composeFiles", mcp.Description("Optional comma-separated Docker Compose file paths")),
+		mcp.WithString("workdir", mcp.Description("Optional working directory for Docker Compose auto-detection")),
 	)
 	s.AddTool(diagnoseTool, wrapToolHandler("skipper_diagnose", handleDiagnose))
 
@@ -103,10 +115,13 @@ func NewMCPServer() *MCPServer {
 
 	// 8. Tool: skipper_investigate_incident
 	investigateTool := mcp.NewTool("skipper_investigate_incident",
-		mcp.WithDescription("Correlates operational memory timeline events with 8-detector diagnostics to produce a unified incident report"),
-		mcp.WithString("workload", mcp.Required(), mcp.Description("Workload name to investigate")),
-		mcp.WithString("logs", mcp.Required(), mcp.Description("Recent container logs or events")),
+		mcp.WithDescription("Correlates operational memory timeline events with live or log-based deterministic diagnostics to produce a unified incident report"),
+		mcp.WithString("workload", mcp.Description("Workload, service, or container name to investigate (optional when investigating a Compose stack)")),
+		mcp.WithString("logs", mcp.Description("Optional recent container logs or events (omit for live runtime inspection)")),
+		mcp.WithString("runtime", mcp.Description("Target runtime for live inspection: docker or kubernetes (default: docker)")),
 		mcp.WithString("namespace", mcp.Description("Target Kubernetes namespace (default: default)")),
+		mcp.WithString("composeFiles", mcp.Description("Optional comma-separated Docker Compose file paths")),
+		mcp.WithString("workdir", mcp.Description("Optional working directory for Docker Compose auto-detection")),
 		mcp.WithNumber("windowMinutes", mcp.Description("Lookback window in minutes for operational memory timeline (default: 60)")),
 	)
 	s.AddTool(investigateTool, wrapToolHandler("skipper_investigate_incident", handleInvestigateIncident))
@@ -289,23 +304,196 @@ func handleManifest(ctx context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(bundle.FullYaml()), nil
 }
 
+func hasSkipperSpec(dir string) bool {
+	for _, name := range []string{"skipper.yaml", "app.yaml"} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveMCPComposeFiles(composeFilesArg, workdir, workload string) ([]string, error) {
+	if strings.TrimSpace(composeFilesArg) != "" {
+		parts := strings.Split(composeFilesArg, ",")
+		files := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				files = append(files, trimmed)
+			}
+		}
+		if len(files) == 0 {
+			return nil, fmt.Errorf("invalid composeFiles parameter: no valid paths provided")
+		}
+		return files, nil
+	}
+
+	if workdir == "" && workload != "" {
+		return nil, nil
+	}
+
+	dir := workdir
+	if dir == "" {
+		dir = "."
+	}
+	if hasSkipperSpec(dir) {
+		return nil, nil
+	}
+
+	found, err := transpile.FindComposeFiles(dir)
+	if err != nil || len(found) == 0 {
+		return nil, nil
+	}
+	return found, nil
+}
+
+func diagnoseDockerCompose(
+	ctx context.Context,
+	eng *diagnostics.ContextGroundedEngine,
+	ns, workload string,
+	composeFiles []string,
+) ([]diagnostics.DiagnosticFinding, string, error) {
+	proj, err := transpile.LoadComposeProjects(composeFiles)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to load compose project: %w", err)
+	}
+
+	runner := newMCPComposeRunner()
+	statuses, err := runner.StatusWithFiles(ctx, composeFiles, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to query compose status: %w", err)
+	}
+	if len(statuses) == 0 {
+		return nil, "", fmt.Errorf("no containers found for compose project %s", proj.Name)
+	}
+
+	if workload != "" {
+		var matchedTargets []string
+		for _, st := range statuses {
+			if strings.EqualFold(strings.TrimSpace(st.Service), workload) || strings.EqualFold(strings.TrimSpace(st.Name), workload) {
+				target := strings.TrimSpace(st.Name)
+				if target == "" {
+					target = strings.TrimSpace(st.Service)
+				}
+				if target != "" {
+					matchedTargets = append(matchedTargets, target)
+				}
+			}
+		}
+		if len(matchedTargets) == 0 {
+			findings, err := eng.RunDiagnostics(ctx, ns, workload)
+			return findings, workload, err
+		}
+		var all []diagnostics.DiagnosticFinding
+		for _, target := range matchedTargets {
+			findings, err := eng.RunDiagnostics(ctx, ns, target)
+			if err != nil {
+				return nil, "", err
+			}
+			all = append(all, findings...)
+		}
+		return all, workload, nil
+	}
+
+	var all []diagnostics.DiagnosticFinding
+	diagnosed := 0
+	for _, st := range statuses {
+		target := strings.TrimSpace(st.Name)
+		if target == "" {
+			target = strings.TrimSpace(st.Service)
+		}
+		if target == "" {
+			continue
+		}
+		diagnosed++
+		findings, err := eng.RunDiagnostics(ctx, ns, target)
+		if err != nil {
+			return nil, "", err
+		}
+		all = append(all, findings...)
+	}
+	if diagnosed == 0 {
+		return nil, "", fmt.Errorf("no container targets found for compose project %s", proj.Name)
+	}
+
+	effective := strings.TrimSpace(proj.Name)
+	if effective == "" {
+		effective = "compose-stack"
+	}
+	return all, effective, nil
+}
+
+func runMCPDiagnostics(
+	ctx context.Context,
+	request mcp.CallToolRequest,
+	ledger *opmem.OperationalMemoryLedger,
+) ([]diagnostics.DiagnosticFinding, string, string, error) {
+	workload := strings.TrimSpace(request.GetString("workload", ""))
+	logs := request.GetString("logs", "")
+	ns := strings.TrimSpace(request.GetString("namespace", "default"))
+	if ns == "" {
+		ns = "default"
+	}
+
+	// Offline regex matrix mode when logs are explicitly provided.
+	if strings.TrimSpace(logs) != "" {
+		if workload == "" {
+			return nil, "", ns, fmt.Errorf("invalid workload parameter: workload is required when logs are provided")
+		}
+		matrix := diagnostics.NewDeterministicMatrix(ledger)
+		findings, err := matrix.Diagnose(ctx, ns, workload, boundInputLogs(logs))
+		return findings, workload, ns, err
+	}
+
+	// Live runtime inspection mode.
+	rt := strings.ToLower(strings.TrimSpace(request.GetString("runtime", "docker")))
+	if rt == "" {
+		rt = "docker"
+	}
+	if rt != "docker" && rt != "kubernetes" {
+		return nil, "", ns, fmt.Errorf("invalid runtime %q: must be 'docker' or 'kubernetes'", rt)
+	}
+
+	eng := newMCPDiagEngine(ledger)
+	eng.Runtime = rt
+
+	if rt == "kubernetes" {
+		if workload == "" {
+			return nil, "", ns, fmt.Errorf("invalid workload parameter: workload is required for kubernetes runtime")
+		}
+		findings, err := eng.RunDiagnostics(ctx, ns, workload)
+		return findings, workload, ns, err
+	}
+
+	composeFilesArg := strings.TrimSpace(request.GetString("composeFiles", ""))
+	workdir := strings.TrimSpace(request.GetString("workdir", ""))
+	composeFiles, err := resolveMCPComposeFiles(composeFilesArg, workdir, workload)
+	if err != nil {
+		return nil, "", ns, err
+	}
+	if len(composeFiles) > 0 {
+		findings, effective, err := diagnoseDockerCompose(ctx, eng, ns, workload, composeFiles)
+		return findings, effective, ns, err
+	}
+
+	if workload == "" {
+		return nil, "", ns, fmt.Errorf("invalid workload parameter: workload is required when no Compose files are found")
+	}
+	findings, err := eng.RunDiagnostics(ctx, ns, workload)
+	return findings, workload, ns, err
+}
+
 func handleDiagnose(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("diagnose cancelled: %v", err)), nil
 	}
-	workload, err := request.RequireString("workload")
-	if err != nil || strings.TrimSpace(workload) == "" {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid workload parameter: %v", err)), nil
-	}
-	logs, err := request.RequireString("logs")
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid logs parameter: %v", err)), nil
-	}
 
-	matrix := diagnostics.NewDeterministicMatrix(nil)
-	findings, err := matrix.Diagnose(ctx, "default", strings.TrimSpace(workload), boundInputLogs(logs))
+	findings, _, _, err := runMCPDiagnostics(ctx, request, nil)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if findings == nil {
+		findings = []diagnostics.DiagnosticFinding{}
 	}
 
 	data, _ := yaml.Marshal(findings)
@@ -419,21 +607,20 @@ func severityRank(s diagnostics.IncidentSeverity) int {
 	}
 }
 
+func filterIncidentTimeline(events []opmem.CausalEvent) []opmem.CausalEvent {
+	filtered := make([]opmem.CausalEvent, 0, len(events))
+	for _, ev := range events {
+		if strings.EqualFold(strings.TrimSpace(ev.Type), "SYSTEM_SIGNAL") {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	return filtered
+}
+
 func handleInvestigateIncident(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("incident investigation cancelled: %v", err)), nil
-	}
-	workload, err := request.RequireString("workload")
-	if err != nil || strings.TrimSpace(workload) == "" {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid workload parameter: %v", err)), nil
-	}
-	logs, err := request.RequireString("logs")
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid logs parameter: %v", err)), nil
-	}
-	ns := strings.TrimSpace(request.GetString("namespace", "default"))
-	if ns == "" {
-		ns = "default"
 	}
 	windowMin := request.GetInt("windowMinutes", 60)
 	if windowMin <= 0 {
@@ -442,15 +629,14 @@ func handleInvestigateIncident(ctx context.Context, request mcp.CallToolRequest)
 
 	mcpLedgerMu.Lock()
 	ledger, _ := opmem.NewOperationalMemoryLedger("")
-	matrix := diagnostics.NewDeterministicMatrix(ledger)
-	findings, err := matrix.Diagnose(ctx, ns, strings.TrimSpace(workload), boundInputLogs(logs))
+	findings, effectiveWorkload, ns, err := runMCPDiagnostics(ctx, request, ledger)
 	var timeline []opmem.CausalEvent
 	var sessions []opmem.DebugSessionRecord
-	if err == nil && ledger != nil {
-		if evts, qErr := ledger.QueryTimeline(workload, time.Duration(windowMin)*time.Minute); qErr == nil {
-			timeline = evts
+	if err == nil && ledger != nil && effectiveWorkload != "" {
+		if evts, qErr := ledger.QueryTimeline(effectiveWorkload, time.Duration(windowMin)*time.Minute); qErr == nil {
+			timeline = filterIncidentTimeline(evts)
 		}
-		if sess, sErr := ledger.ListDebugSessions(workload); sErr == nil {
+		if sess, sErr := ledger.ListDebugSessions(effectiveWorkload); sErr == nil {
 			sessions = sess
 		}
 	}
@@ -467,12 +653,12 @@ func handleInvestigateIncident(ctx context.Context, request mcp.CallToolRequest)
 	}
 
 	highestSev := diagnostics.SeverityInfo
-	rootCause := "No deterministic anomalies detected in provided logs"
+	rootCause := "No deterministic anomalies detected"
 	var remediationSteps []string
 	seenSteps := make(map[string]bool)
 
 	for _, f := range findings {
-		if severityRank(f.Severity) > severityRank(highestSev) || rootCause == "No deterministic anomalies detected in provided logs" {
+		if severityRank(f.Severity) > severityRank(highestSev) || rootCause == "No deterministic anomalies detected" {
 			highestSev = f.Severity
 			rootCause = f.RootCause
 		}
@@ -493,7 +679,7 @@ func handleInvestigateIncident(ctx context.Context, request mcp.CallToolRequest)
 	}
 
 	report := IncidentReport{
-		Workload:         workload,
+		Workload:         effectiveWorkload,
 		Namespace:        ns,
 		Severity:         string(highestSev),
 		RootCause:        rootCause,

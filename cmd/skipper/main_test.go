@@ -2584,3 +2584,114 @@ networks:
 		}
 	})
 }
+
+func TestMCPConfigSkillAndNoCacheCLI(t *testing.T) {
+	t.Run("mcp config prints valid OpenCode and Claude snippets and merges --write cleanly", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+
+		out, _, err := executeCLI(t, "mcp", "config", "--client", "opencode")
+		if err != nil {
+			t.Fatalf("mcp config opencode failed: %v", err)
+		}
+		if !strings.Contains(out, `"type": "local"`) || !strings.Contains(out, `"https://opencode.ai/config.json"`) {
+			t.Errorf("unexpected opencode config output:\n%s", out)
+		}
+
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "mcp", "config", "--client", "claude")
+		if err != nil {
+			t.Fatalf("mcp config claude failed: %v", err)
+		}
+		if !strings.Contains(out, `"mcpServers"`) || !strings.Contains(out, `"args"`) {
+			t.Errorf("unexpected claude config output:\n%s", out)
+		}
+
+		// Pre-populate opencode.json with another MCP server and extra setting, then merge --write
+		existing := `{
+  "theme": "tokyonight",
+  "mcp": {
+    "context7": {
+      "type": "local",
+      "command": ["npx", "-y", "@upstash/context7-mcp"],
+      "enabled": true
+    }
+  }
+}`
+		cfgPath := filepath.Join(dir, "opencode.json")
+		if err := os.WriteFile(cfgPath, []byte(existing), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "mcp", "config", "--client", "opencode", "--write")
+		if err != nil {
+			t.Fatalf("mcp config --write failed: %v\nout=%s", err, out)
+		}
+		mergedBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var merged map[string]interface{}
+		if err := json.Unmarshal(mergedBytes, &merged); err != nil {
+			t.Fatalf("merged opencode.json invalid JSON: %v\n%s", err, string(mergedBytes))
+		}
+		if merged["theme"] != "tokyonight" {
+			t.Errorf("expected existing 'theme' preserved, got %v", merged["theme"])
+		}
+		mcpMap, ok := merged["mcp"].(map[string]interface{})
+		if !ok || mcpMap["context7"] == nil || mcpMap["skipper"] == nil {
+			t.Errorf("expected both 'context7' and 'skipper' preserved in mcp map, got %+v", merged["mcp"])
+		}
+	})
+
+	t.Run("mcp skill prints embedded SKILL.md and writes --out", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+
+		out, _, err := executeCLI(t, "mcp", "skill")
+		if err != nil {
+			t.Fatalf("mcp skill failed: %v", err)
+		}
+		if !strings.HasPrefix(out, "---") || !strings.Contains(out, "name: skipper") {
+			t.Errorf("unexpected mcp skill output:\n%s", out)
+		}
+
+		skillOut := filepath.Join(dir, ".agents", "skills", "skipper", "SKILL.md")
+		resetGlobals(t)
+		_, _, err = executeCLI(t, "mcp", "skill", "--out", skillOut)
+		if err != nil {
+			t.Fatalf("mcp skill --out failed: %v", err)
+		}
+		written, err := os.ReadFile(skillOut)
+		if err != nil || !strings.Contains(string(written), "name: skipper") {
+			t.Fatalf("expected skill written to %s, err=%v", skillOut, err)
+		}
+	})
+
+	t.Run("build --no-cache and up --build --no-cache --dry-run", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM node:22-alpine\n"), 0644)
+
+		out, _, err := executeCLI(t, "build", "--no-cache", "--dry-run")
+		if err != nil {
+			t.Fatalf("build --no-cache --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "--no-cache") {
+			t.Errorf("expected --no-cache in build --dry-run command:\n%s", out)
+		}
+
+		resetGlobals(t)
+		_ = os.Remove(filepath.Join(dir, "Dockerfile"))
+		_ = os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte("services:\n  api:\n    build: ./services/api\n"), 0644)
+
+		out, _, err = executeCLI(t, "up", "--build", "--no-cache", "--dry-run")
+		if err != nil {
+			t.Fatalf("up --build --no-cache --dry-run failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "build --no-cache") || !strings.Contains(out, "--force-recreate") {
+			t.Errorf("expected build --no-cache and --force-recreate in up --dry-run:\n%s", out)
+		}
+	})
+}

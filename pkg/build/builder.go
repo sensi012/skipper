@@ -331,6 +331,9 @@ func (b *CNBBuilder) resolveBuildPlan(ctx context.Context, spec *config.AppSpec,
 			return nil, err
 		}
 		buildArgs := []string{"docker", "build", "-t", targetTag, "-f", dfPath}
+		if spec.Build.NoCache {
+			buildArgs = append(buildArgs, "--no-cache")
+		}
 		if strings.TrimSpace(spec.Build.Target) != "" {
 			buildArgs = append(buildArgs, "--target", strings.TrimSpace(spec.Build.Target))
 		}
@@ -351,6 +354,9 @@ func (b *CNBBuilder) resolveBuildPlan(ctx context.Context, spec *config.AppSpec,
 		return nil, err
 	}
 	buildArgs := []string{"docker", "build", "-t", targetTag, "-f", "-"}
+	if spec.Build.NoCache {
+		buildArgs = append(buildArgs, "--no-cache")
+	}
 	if strings.TrimSpace(spec.Build.Target) != "" {
 		buildArgs = append(buildArgs, "--target", strings.TrimSpace(spec.Build.Target))
 	}

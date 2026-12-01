@@ -255,3 +255,142 @@ func TestContextGroundedEngine_DockerRuntime(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractAppCrashLines(t *testing.T) {
+	longErr := "Error: " + strings.Repeat("x", 300)
+	logs := strings.Join([]string{
+		"normal startup line",
+		"  [nodemon] app crashed - waiting for file changes before starting...  ",
+		"  [nodemon] app crashed - waiting for file changes before starting...  ",
+		"TypeError: Cannot read properties of undefined",
+		"Error: Cannot find module 'express'",
+		"Traceback (most recent call last):",
+		longErr,
+		"FATAL: extra line beyond cap of 5",
+	}, "\n")
+
+	lines := ExtractAppCrashLines(logs)
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 capped deduplicated lines, got %d: %v", len(lines), lines)
+	}
+	if lines[0] != "[nodemon] app crashed - waiting for file changes before starting..." {
+		t.Errorf("unexpected first line: %q", lines[0])
+	}
+	if len(lines[4]) != 240 || !strings.HasSuffix(lines[4], "...") {
+		t.Errorf("expected 240-char truncated line with '...', got len=%d: %q", len(lines[4]), lines[4])
+	}
+	if got := ExtractAppCrashLines("   \n\t\n"); len(got) != 0 {
+		t.Errorf("expected empty slice for blank logs, got %v", got)
+	}
+}
+
+func TestDiagnostics_AppCrashAndConnectionRefused127(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unhealthy running container with nodemon crash suppresses IPv4/IPv6 hint", func(t *testing.T) {
+		inspectJSON := `[{"Name":"/app-api-1","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":3,"Log":[{"ExitCode":1,"Output":"wget: can't connect to remote host (127.0.0.1): Connection refused\n"}]}}}]`
+		crashLogs := "[nodemon] starting `node server.js`\nError: Cannot find module 'express'\nTypeError: bad config\nReferenceError: x is not defined\nSyntaxError: bad token\n[nodemon] app crashed - waiting for file changes before starting...\n"
+
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "docker"
+		eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "inspect" {
+				return fakeDiagExec(inspectJSON, 0)(ctx, name, args...)
+			}
+			return fakeDiagExec(crashLogs, 0)(ctx, name, args...)
+		})
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "app-api-1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) == 0 {
+			t.Fatal("expected findings, got 0")
+		}
+		f := findings[0]
+		if !strings.Contains(f.RootCause, "Application crashed inside a running container") {
+			t.Errorf("unexpected rootCause: %s", f.RootCause)
+		}
+		if strings.Contains(f.SuggestedFix, "IPv6") || strings.Contains(f.SuggestedFix, "IPv4") {
+			t.Errorf("did not expect IPv4/IPv6 hint when app crashed, got: %s", f.SuggestedFix)
+		}
+		crashEvidenceCount := 0
+		for _, ev := range f.Evidence {
+			if strings.HasPrefix(ev, "Application crash in logs: ") {
+				crashEvidenceCount++
+			}
+		}
+		if crashEvidenceCount != 3 {
+			t.Errorf("expected 3 capped crash evidence lines, got %d (%v)", crashEvidenceCount, f.Evidence)
+		}
+	})
+
+	t.Run("connection refused on 127.0.0.1 skips IPv4/IPv6 hint", func(t *testing.T) {
+		inspectJSON := `[{"Name":"/app-api-1","State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"unhealthy","FailingStreak":2,"Log":[{"ExitCode":1,"Output":"connect to 127.0.0.1:8080: Connection refused\n"}]}}}]`
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "docker"
+		eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "inspect" {
+				return fakeDiagExec(inspectJSON, 0)(ctx, name, args...)
+			}
+			return fakeDiagExec("listening on port 3000\n", 0)(ctx, name, args...)
+		})
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "app-api-1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) == 0 {
+			t.Fatal("expected finding, got 0")
+		}
+		f := findings[0]
+		if !strings.Contains(f.SuggestedFix, "127.0.0.1") || strings.Contains(f.SuggestedFix, "IPv6") {
+			t.Errorf("expected 127.0.0.1-specific fix without IPv6 hint, got: %s", f.SuggestedFix)
+		}
+	})
+
+	t.Run("CrashLoopDetector matches nodemon app crashed", func(t *testing.T) {
+		d := &CrashLoopDetector{}
+		f, err := d.Evaluate(ctx, "default", "api", "[nodemon] app crashed - waiting for file changes")
+		if err != nil || f == nil {
+			t.Fatalf("expected CrashLoopDetector finding for nodemon crash, got finding=%v err=%v", f, err)
+		}
+	})
+
+	t.Run("RunDiagnostics does not self-echo SYSTEM_SIGNAL events as mutations", func(t *testing.T) {
+		ledger, err := opmem.NewOperationalMemoryLedger(t.TempDir())
+		if err != nil {
+			t.Fatalf("failed to create ledger: %v", err)
+		}
+		_ = ledger.RecordTelemetryEvent(&opmem.CausalEvent{
+			Timestamp:   time.Now().UTC(),
+			Type:        "SYSTEM_SIGNAL",
+			Source:      "ContainerHealthDetector",
+			Description: "Prior signal on api-1",
+			Severity:    "CRITICAL",
+		})
+
+		inspectJSON := `[{"Name":"/api-1","State":{"Status":"exited","Running":false,"ExitCode":1}}]`
+		eng := NewContextGroundedEngine(ledger)
+		eng.Runtime = "docker"
+		eng.SetExecCommand(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "inspect" {
+				return fakeDiagExec(inspectJSON, 0)(ctx, name, args...)
+			}
+			return fakeDiagExec("exit 1\n", 0)(ctx, name, args...)
+		})
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "api-1")
+		if err != nil {
+			t.Fatalf("RunDiagnostics failed: %v", err)
+		}
+		if len(findings) == 0 {
+			t.Fatal("expected finding")
+		}
+		for _, ev := range findings[0].Evidence {
+			if strings.Contains(ev, "Preceded by mutation") {
+				t.Errorf("unexpected self-echoed mutation evidence: %s", ev)
+			}
+		}
+	})
+}
