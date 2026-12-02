@@ -623,14 +623,23 @@ Launches an official Model Context Protocol (MCP) server over standard I/O (`std
 `skipper mcp` reads **zero** credentials from environment variables (`VAULT_TOKEN` is only read lazily at runtime by the CLI-only `skipper secret sync` command).
 
 #### Subcommands
-- `skipper mcp config --client opencode|claude|cursor|windsurf|antigravity [--binary <path>] [--write] [--out <path>]` — Prints or merges the Skipper MCP client configuration (`opencode.json`, `.mcp.json`, `.cursor/mcp.json`, or custom `--out` path) without overwriting other configured servers.
+- `skipper mcp config --client opencode|claude|cursor|windsurf|antigravity|vscode|codex [--binary <path>] [--write] [--out <path>]` — Prints or merges the Skipper MCP client configuration without overwriting other configured servers. Default `--write` paths:
+  - `opencode`: `opencode.json`
+  - `claude`: `.mcp.json`
+  - `cursor`: `.cursor/mcp.json`
+  - `vscode`: `.vscode/mcp.json`
+  - `antigravity`: `~/.gemini/config/mcp_config.json`
+  - `windsurf`: `~/.codeium/windsurf/mcp_config.json`
+  - `codex`: `~/.codex/config.toml`
 - `skipper mcp skill [--out <path>]` — Prints or exports the embedded `SKILL.md` guide for AI coding agents.
 
 ```bash
 $ skipper mcp
 $ skipper mcp config --client opencode --write
-$ skipper mcp config --client cursor --write
-$ skipper mcp skill --out .opencode/skills/skipper/SKILL.md
+$ skipper mcp config --client antigravity --write
+$ skipper mcp config --client vscode --write
+$ skipper mcp config --client codex --write
+$ skipper mcp skill --out .agents/skills/skipper/SKILL.md
 ```
 
 ### `skipper explain`

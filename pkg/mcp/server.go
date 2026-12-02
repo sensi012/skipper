@@ -47,7 +47,7 @@ type MCPServer struct {
 	srv *server.MCPServer
 }
 
-const defaultMCPServerVersion = "0.1.1"
+const defaultMCPServerVersion = "0.1.2"
 
 func NewMCPServer() *MCPServer {
 	return NewMCPServerWithVersion(defaultMCPServerVersion)
