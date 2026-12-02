@@ -1,12 +1,12 @@
 {
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Intent-first developer platform CLI for Docker and Kubernetes",
   "homepage": "https://github.com/sensi012/skipper",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/sensi012/skipper/releases/download/v0.1.1/skipper-windows-amd64.exe#/skipper.exe",
-      "hash": "b32bc0d71932d828399d46456548e2afad05684543a8962d1734194e2a0dec2c"
+      "url": "https://github.com/sensi012/skipper/releases/download/v0.1.2/skipper-windows-amd64.exe#/skipper.exe",
+      "hash": "b548395943519718fb656765e8981ae5236ad307bd2a616e6a41b7cfcf633a42"
     }
   },
   "bin": "skipper.exe",

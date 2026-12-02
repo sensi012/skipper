@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: sensi012.skipper
-PackageVersion: 0.1.1
+PackageVersion: 0.1.2
 PackageLocale: en-US
 Publisher: sensi012
 PublisherUrl: https://github.com/sensi012/skipper
@@ -21,8 +21,8 @@ Commands:
   - skipper
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/sensi012/skipper/releases/download/v0.1.1/skipper-windows-amd64.exe
-    InstallerSha256: B32BC0D71932D828399D46456548E2AFAD05684543A8962D1734194E2A0DEC2C
+    InstallerUrl: https://github.com/sensi012/skipper/releases/download/v0.1.2/skipper-windows-amd64.exe
+    InstallerSha256: B548395943519718FB656765E8981AE5236AD307BD2A616E6A41B7CFCF633A42
     NestedInstallerFiles:
       - RelativeFilePath: skipper-windows-amd64.exe
         PortableCommandAlias: skipper
