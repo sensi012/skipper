@@ -47,18 +47,38 @@ type MCPServer struct {
 	srv *server.MCPServer
 }
 
+const defaultMCPServerVersion = "0.1.1"
+
 func NewMCPServer() *MCPServer {
-	s := server.NewMCPServer("skipper-mcp", "1.0.0")
+	return NewMCPServerWithVersion(defaultMCPServerVersion)
+}
+
+func NewMCPServerWithVersion(ver string) *MCPServer {
+	v := strings.TrimSpace(ver)
+	if v == "" {
+		v = defaultMCPServerVersion
+	}
+	s := server.NewMCPServer("skipper-mcp", v)
 
 	// 1. Tool: skipper_doctor
 	doctorTool := mcp.NewTool("skipper_doctor",
 		mcp.WithDescription("Audits developer environment prerequisites: Docker daemon status, kubectl availability, Kind CLI, and port conflicts"),
+		mcp.WithTitleAnnotation("Skipper Environment Doctor"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 	)
 	s.AddTool(doctorTool, wrapToolHandler("skipper_doctor", handleDoctor))
 
 	// 2. Tool: skipper_init
 	initTool := mcp.NewTool("skipper_init",
 		mcp.WithDescription("Inspects the current project and generates a production-hardened skipper.yaml"),
+		mcp.WithTitleAnnotation("Generate Skipper Spec"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithString("name", mcp.Description("Optional workload name")),
 		mcp.WithNumber("port", mcp.Description("Optional primary container port")),
 	)
@@ -67,6 +87,11 @@ func NewMCPServer() *MCPServer {
 	// 3. Tool: skipper_policy_check
 	policyTool := mcp.NewTool("skipper_policy_check",
 		mcp.WithDescription("Validates skipper.yaml against organizational compliance and security policies"),
+		mcp.WithTitleAnnotation("Check Skipper Policies"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithString("configPath", mcp.Description("Path to skipper.yaml (defaults to skipper.yaml)")),
 	)
 	s.AddTool(policyTool, wrapToolHandler("skipper_policy_check", handlePolicyCheck))
@@ -74,6 +99,11 @@ func NewMCPServer() *MCPServer {
 	// 4. Tool: skipper_manifest
 	manifestTool := mcp.NewTool("skipper_manifest",
 		mcp.WithDescription("Compiles skipper.yaml into complete hardened Kubernetes manifests (Deployments, Services, NetworkPolicies, PDBs)"),
+		mcp.WithTitleAnnotation("Synthesize Kubernetes Manifests"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
 		mcp.WithString("configPath", mcp.Description("Path to skipper.yaml")),
 		mcp.WithString("namespace", mcp.Description("Target Kubernetes namespace (default: default)")),
 	)
@@ -82,6 +112,11 @@ func NewMCPServer() *MCPServer {
 	// 5. Tool: skipper_diagnose
 	diagnoseTool := mcp.NewTool("skipper_diagnose",
 		mcp.WithDescription("Runs deterministic diagnostics on live Docker/Compose/Kubernetes workloads (when logs are omitted) or on provided logs via the 8-detector matrix"),
+		mcp.WithTitleAnnotation("Diagnose Workload Health"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("workload", mcp.Description("Workload, service, or container name to diagnose (optional when diagnosing a Compose stack)")),
 		mcp.WithString("logs", mcp.Description("Optional recent container logs or events (omit for live runtime inspection)")),
 		mcp.WithString("runtime", mcp.Description("Target runtime for live inspection: docker or kubernetes (default: docker)")),
@@ -94,6 +129,11 @@ func NewMCPServer() *MCPServer {
 	// 6. Tool: skipper_rightsize
 	rightsizeTool := mcp.NewTool("skipper_rightsize",
 		mcp.WithDescription("Analyzes workload resource allocations vs actual P95 utilization (Prometheus, kubectl top, or baseline) to calculate monthly cloud cost savings"),
+		mcp.WithTitleAnnotation("Analyze Resource Rightsizing"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("configPath", mcp.Description("Path to skipper.yaml")),
 		mcp.WithString("namespace", mcp.Description("Target Kubernetes namespace (default: default)")),
 		mcp.WithString("prometheusUrl", mcp.Description("Optional Prometheus HTTP endpoint for live P95 metrics")),
@@ -104,6 +144,11 @@ func NewMCPServer() *MCPServer {
 	// 7. Tool: skipper_rollback
 	rollbackTool := mcp.NewTool("skipper_rollback",
 		mcp.WithDescription("Executes or dry-runs a Kubernetes deployment rollback (kubectl rollout undo) and records the mutation in operational memory"),
+		mcp.WithTitleAnnotation("Rollback Kubernetes Workload"),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithIdempotentHintAnnotation(false),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("workload", mcp.Required(), mcp.Description("Workload name to roll back")),
 		mcp.WithString("revision", mcp.Description("Target revision number or 'previous' (default: previous)")),
 		mcp.WithString("reason", mcp.Description("Reason for triggering rollback")),
@@ -116,6 +161,11 @@ func NewMCPServer() *MCPServer {
 	// 8. Tool: skipper_investigate_incident
 	investigateTool := mcp.NewTool("skipper_investigate_incident",
 		mcp.WithDescription("Correlates operational memory timeline events with live or log-based deterministic diagnostics to produce a unified incident report"),
+		mcp.WithTitleAnnotation("Investigate Workload Incident"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("workload", mcp.Description("Workload, service, or container name to investigate (optional when investigating a Compose stack)")),
 		mcp.WithString("logs", mcp.Description("Optional recent container logs or events (omit for live runtime inspection)")),
 		mcp.WithString("runtime", mcp.Description("Target runtime for live inspection: docker or kubernetes (default: docker)")),
@@ -129,6 +179,11 @@ func NewMCPServer() *MCPServer {
 	// 9. Tool: skipper_sbom
 	sbomTool := mcp.NewTool("skipper_sbom",
 		mcp.WithDescription("Generates a CycloneDX 1.5 or SPDX 2.3 Software Bill of Materials (SBOM) for a directory or OCI image"),
+		mcp.WithTitleAnnotation("Generate Software Bill of Materials"),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("target", mcp.Description("Target project directory or OCI image reference (default: .)")),
 		mcp.WithString("format", mcp.Description("SBOM format: cyclonedx or spdx (default: cyclonedx)")),
 		mcp.WithString("outputPath", mcp.Description("Optional file path to write the generated SBOM JSON")),
@@ -138,6 +193,11 @@ func NewMCPServer() *MCPServer {
 	// 10. Tool: skipper_drift_check
 	driftTool := mcp.NewTool("skipper_drift_check",
 		mcp.WithDescription("Detects configuration drift between desired and live Kubernetes manifests or against a target cluster context"),
+		mcp.WithTitleAnnotation("Check Kubernetes Configuration Drift"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
 		mcp.WithString("desiredYaml", mcp.Description("Desired Kubernetes manifest YAML (for direct manifest comparison)")),
 		mcp.WithString("liveYaml", mcp.Description("Live Kubernetes manifest YAML (for direct manifest comparison)")),
 		mcp.WithString("configPath", mcp.Description("Path to skipper.yaml (used for live cluster drift check when desiredYaml is omitted)")),
@@ -629,7 +689,7 @@ func handleInvestigateIncident(ctx context.Context, request mcp.CallToolRequest)
 
 	mcpLedgerMu.Lock()
 	ledger, _ := opmem.NewOperationalMemoryLedger("")
-	findings, effectiveWorkload, ns, err := runMCPDiagnostics(ctx, request, ledger)
+	findings, effectiveWorkload, ns, err := runMCPDiagnostics(ctx, request, nil)
 	var timeline []opmem.CausalEvent
 	var sessions []opmem.DebugSessionRecord
 	if err == nil && ledger != nil && effectiveWorkload != "" {

@@ -556,6 +556,15 @@ func TestMCPHandleInvestigateIncident(t *testing.T) {
 	})
 
 	t.Run("correlates OOM logs with operational memory timeline", func(t *testing.T) {
+		ledgerBefore, err := opmem.NewOperationalMemoryLedger("")
+		if err != nil {
+			t.Fatalf("open ledger before: %v", err)
+		}
+		eventsBefore, err := ledgerBefore.QueryTimeline("billing-svc", 60*60*1e9)
+		if err != nil {
+			t.Fatalf("query timeline before: %v", err)
+		}
+
 		req := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
 				Name: "skipper_investigate_incident",
@@ -583,6 +592,18 @@ func TestMCPHandleInvestigateIncident(t *testing.T) {
 		}
 		if len(report.Findings) == 0 || len(report.Timeline) == 0 || len(report.RemediationSteps) == 0 {
 			t.Fatalf("expected non-empty findings, timeline, and remediationSteps, got: %+v", report)
+		}
+
+		ledgerAfter, err := opmem.NewOperationalMemoryLedger("")
+		if err != nil {
+			t.Fatalf("open ledger after: %v", err)
+		}
+		eventsAfter, err := ledgerAfter.QueryTimeline("billing-svc", 60*60*1e9)
+		if err != nil {
+			t.Fatalf("query timeline after: %v", err)
+		}
+		if len(eventsAfter) != len(eventsBefore) {
+			t.Fatalf("expected skipper_investigate_incident to be strictly read-only (events before=%d, after=%d)", len(eventsBefore), len(eventsAfter))
 		}
 	})
 
@@ -1002,6 +1023,104 @@ func TestEmbeddedSkillParity(t *testing.T) {
 	}
 	if EmbeddedSkillMarkdown != string(diskBytes) {
 		t.Fatalf("EmbeddedSkillMarkdown does not match docs/skills/skipper/SKILL.md byte-for-byte")
+	}
+}
+
+func TestMCPToolAnnotationsCompleteAndExplicit(t *testing.T) {
+	type expectedHints struct {
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
+	}
+	expected := map[string]expectedHints{
+		"skipper_doctor":               {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"skipper_init":                 {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"skipper_policy_check":         {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"skipper_manifest":             {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"skipper_diagnose":             {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"skipper_rightsize":            {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"skipper_rollback":             {readOnly: false, destructive: true, idempotent: false, openWorld: true},
+		"skipper_investigate_incident": {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"skipper_sbom":                 {readOnly: false, destructive: false, idempotent: true, openWorld: true},
+		"skipper_drift_check":          {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+	}
+
+	requests := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"annot-test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+	}
+	stdin := strings.NewReader(strings.Join(requests, "\n") + "\n")
+	var stdout, stderr bytes.Buffer
+
+	srv := NewMCPServerWithVersion("0.1.1-test")
+	if err := srv.ServeIO(context.Background(), stdin, &stdout, &stderr); err != nil {
+		t.Fatalf("ServeIO failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSON-RPC responses, got %d:\n%s", len(lines), stdout.String())
+	}
+
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name        string                 `json:"name"`
+				Annotations map[string]interface{} `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+		t.Fatalf("failed to unmarshal tools/list response: %v", err)
+	}
+	if len(listResp.Result.Tools) != len(expected) {
+		t.Fatalf("expected %d tools, got %d", len(expected), len(listResp.Result.Tools))
+	}
+
+	seen := make(map[string]bool, len(expected))
+	for _, tool := range listResp.Result.Tools {
+		seen[tool.Name] = true
+		exp, ok := expected[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool in tools/list: %q", tool.Name)
+			continue
+		}
+		if tool.Annotations == nil {
+			t.Errorf("tool %q missing annotations object", tool.Name)
+			continue
+		}
+		title, ok := tool.Annotations["title"].(string)
+		if !ok || strings.TrimSpace(title) == "" {
+			t.Errorf("tool %q missing non-empty annotations.title: %#v", tool.Name, tool.Annotations["title"])
+		}
+
+		assertBoolHint := func(key string, want bool) {
+			raw, exists := tool.Annotations[key]
+			if !exists {
+				t.Errorf("tool %q missing explicit annotations.%s", tool.Name, key)
+				return
+			}
+			got, isBool := raw.(bool)
+			if !isBool {
+				t.Errorf("tool %q annotations.%s is %T, want bool", tool.Name, key, raw)
+				return
+			}
+			if got != want {
+				t.Errorf("tool %q annotations.%s = %v, want %v", tool.Name, key, got, want)
+			}
+		}
+
+		assertBoolHint("readOnlyHint", exp.readOnly)
+		assertBoolHint("destructiveHint", exp.destructive)
+		assertBoolHint("idempotentHint", exp.idempotent)
+		assertBoolHint("openWorldHint", exp.openWorld)
+	}
+	for name := range expected {
+		if !seen[name] {
+			t.Errorf("expected tool %q missing from tools/list", name)
+		}
 	}
 }
 

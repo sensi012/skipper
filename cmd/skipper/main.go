@@ -2791,8 +2791,8 @@ func newSecretCmd() *cobra.Command {
 	}
 
 	syncCmd.Flags().StringVar(&syncProvider, "provider", "vault", "Secret backend provider: vault, aws, or gcp")
-	syncCmd.Flags().StringVar(&syncVaultAddr, "vault-addr", os.Getenv("VAULT_ADDR"), "HashiCorp Vault server URL")
-	syncCmd.Flags().StringVar(&syncVaultToken, "vault-token", os.Getenv("VAULT_TOKEN"), "HashiCorp Vault auth token")
+	syncCmd.Flags().StringVar(&syncVaultAddr, "vault-addr", "", "HashiCorp Vault server URL (defaults to $VAULT_ADDR)")
+	syncCmd.Flags().StringVar(&syncVaultToken, "vault-token", "", "HashiCorp Vault auth token (defaults to $VAULT_TOKEN)")
 	syncCmd.Flags().StringVar(&syncVaultMount, "vault-mount", "secret", "Vault KV v2 mount path")
 	syncCmd.Flags().StringVar(&syncVaultPath, "vault-path", "skipper/app", "Remote secret path in Vault/AWS/GCP")
 	syncCmd.Flags().BoolVar(&syncExternalSecret, "external-secret", false, "Output ExternalSecrets Operator SecretStore + ExternalSecret YAML")
@@ -2891,7 +2891,7 @@ func newMCPCmd() *cobra.Command {
 		Use:   "mcp",
 		Short: "Start Skipper Model Context Protocol (MCP) server over stdio for AI agents",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			srv := mcp.NewMCPServer()
+			srv := mcp.NewMCPServerWithVersion(version)
 			return srv.Start(context.Background())
 		},
 	}

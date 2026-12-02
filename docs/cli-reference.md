@@ -604,20 +604,23 @@ $ skipper rollback payment-api --dry-run -f json
 ### `skipper mcp`
 Launches an official Model Context Protocol (MCP) server over standard I/O (`stdio`), allowing AI agents (OpenCode, Claude Desktop, Cursor, Antigravity, Windsurf) to invoke **10 built-in Skipper operational tools** with panic recovery, 256 KiB output bounding, and strict stdout JSON-RPC 2.0 framing:
 
-| # | Tool Name | Parameters | Description |
-| :--- | :--- | :--- | :--- |
-| 1 | `skipper_doctor` | *(none)* | Audits Docker daemon, `kubectl`, Kind CLI, and port conflicts |
-| 2 | `skipper_init` | `name`, `port` | Inspects the project and generates a hardened `skipper.yaml` |
-| 3 | `skipper_policy_check` | `configPath` | Validates `skipper.yaml` against compliance and security policies |
-| 4 | `skipper_manifest` | `configPath`, `namespace` | Compiles `skipper.yaml` into hardened Kubernetes YAML manifests |
-| 5 | `skipper_diagnose` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir` | Runs the 8-detector deterministic matrix on workload logs (auto-detects live logs/workload when omitted) |
-| 6 | `skipper_rightsize` | `configPath`, `namespace`, `prometheusUrl`, `useKubectlTop` | Analyzes CPU/memory allocations vs live/baseline P95 usage for FinOps savings |
-| 7 | `skipper_rollback` | `workload`*, `revision`, `reason`, `namespace`, `context`, `dryRun` | Executes or dry-runs `kubectl rollout undo` and records the mutation in operational memory |
-| 8 | `skipper_investigate_incident` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir`, `windowMinutes` | Correlates operational memory timeline + debug sessions with 8-detector diagnostics into a unified incident report |
-| 9 | `skipper_sbom` | `target`, `format`, `outputPath` | Generates a CycloneDX 1.5 or SPDX 2.3 SBOM for a directory or OCI image |
-| 10 | `skipper_drift_check` | `desiredYaml`, `liveYaml`, `configPath`, `namespace`, `context` | Detects configuration drift between desired/live YAML or against a live cluster context |
+| # | Tool Name | Parameters | Annotations (`readOnly`, `destructive`, `idempotent`, `openWorld`) | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `skipper_doctor` | *(none)* | `true, false, true, false` | Audits Docker daemon, `kubectl`, Kind CLI, and port conflicts |
+| 2 | `skipper_init` | `name`, `port` | `true, false, true, false` | Inspects the project and generates a hardened `skipper.yaml` |
+| 3 | `skipper_policy_check` | `configPath` | `true, false, true, false` | Validates `skipper.yaml` against compliance and security policies |
+| 4 | `skipper_manifest` | `configPath`, `namespace` | `true, false, true, false` | Compiles `skipper.yaml` into hardened Kubernetes YAML manifests |
+| 5 | `skipper_diagnose` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir` | `true, false, true, true` | Runs the 8-detector deterministic matrix on workload logs (auto-detects live logs/workload when omitted) |
+| 6 | `skipper_rightsize` | `configPath`, `namespace`, `prometheusUrl`, `useKubectlTop` | `true, false, true, true` | Analyzes CPU/memory allocations vs live/baseline P95 usage for FinOps savings |
+| 7 | `skipper_rollback` | `workload`*, `revision`, `reason`, `namespace`, `context`, `dryRun` | `false, true, false, true` | Executes or dry-runs `kubectl rollout undo` and records the mutation in operational memory |
+| 8 | `skipper_investigate_incident` | `workload`, `logs`, `runtime`, `namespace`, `composeFiles`, `workdir`, `windowMinutes` | `true, false, true, true` | Correlates operational memory timeline + debug sessions with 8-detector diagnostics into a unified incident report |
+| 9 | `skipper_sbom` | `target`, `format`, `outputPath` | `false, false, true, true` | Generates a CycloneDX 1.5 or SPDX 2.3 SBOM for a directory or OCI image |
+| 10 | `skipper_drift_check` | `desiredYaml`, `liveYaml`, `configPath`, `namespace`, `context` | `true, false, true, true` | Detects configuration drift between desired/live YAML or against a live cluster context |
 
-*\* Required parameters. `workload` and `logs` are optional on `skipper_diagnose` and `skipper_investigate_incident` (with optional `runtime`, `namespace`, `composeFiles`, and `workdir`).*
+*\* Required parameters. `workload` and `logs` are optional on `skipper_diagnose` and `skipper_investigate_incident` (with optional `runtime`, `namespace`, `composeFiles`, and `workdir`). Every MCP tool explicitly sets all four boolean annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).*
+
+#### Security & Credentials
+`skipper mcp` reads **zero** credentials from environment variables (`VAULT_TOKEN` is only read lazily at runtime by the CLI-only `skipper secret sync` command).
 
 #### Subcommands
 - `skipper mcp config --client opencode|claude|cursor|windsurf|antigravity [--binary <path>] [--write] [--out <path>]` — Prints or merges the Skipper MCP client configuration (`opencode.json`, `.mcp.json`, `.cursor/mcp.json`, or custom `--out` path) without overwriting other configured servers.
