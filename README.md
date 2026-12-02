@@ -4,6 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/sensi012/skipper)](https://github.com/sensi012/skipper/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)](docs/architecture.md)
+[![M8ven Score](https://m8ven.ai/badge/mcp/sensi012/skipper)](https://m8ven.ai/mcp/sensi012/skipper?s=readme)
 
 **Skipper** is a single-binary CLI that unifies building, running, deploying, and diagnosing apps across local Docker, Docker Compose, and Kubernetes. Start from a short `skipper.yaml` or drop straight into an existing `docker-compose.yml` with zero boilerplate.
 
@@ -118,7 +119,7 @@ Contributions are welcome! Check our [Contributing Guidelines](CONTRIBUTING.md),
 
 - **Starter tasks:** [`good first issue`](https://github.com/sensi012/skipper/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/sensi012/skipper/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 - **Questions & proposals:** [GitHub Discussions](https://github.com/sensi012/skipper/discussions)
-- **Security reports:** See [Security Policy](SECURITY.md) for Private Vulnerability Reporting
+- **Security & privacy:** See [Security Policy](SECURITY.md) for Private Vulnerability Reporting and [Privacy Policy](PRIVACY.md) for local-only data handling
 
 ## License
 
