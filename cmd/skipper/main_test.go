@@ -2660,6 +2660,111 @@ func TestMCPConfigSkillAndNoCacheCLI(t *testing.T) {
 		}
 	})
 
+	t.Run("mcp config supports vscode, antigravity, windsurf, and codex default --write paths", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		tmpHome := t.TempDir()
+		t.Setenv("USERPROFILE", tmpHome)
+		t.Setenv("HOME", tmpHome)
+
+		// 1. VS Code: print + merge into .vscode/mcp.json under "servers"
+		out, _, err := executeCLI(t, "mcp", "config", "--client", "vscode")
+		if err != nil {
+			t.Fatalf("mcp config vscode failed: %v", err)
+		}
+		if !strings.Contains(out, `"servers"`) || !strings.Contains(out, `"type": "stdio"`) {
+			t.Errorf("unexpected vscode config output:\n%s", out)
+		}
+		vsPath := filepath.Join(dir, ".vscode", "mcp.json")
+		if err := os.MkdirAll(filepath.Dir(vsPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vsPath, []byte(`{"servers":{"other":{"type":"stdio","command":"npx"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resetGlobals(t)
+		if _, _, err := executeCLI(t, "mcp", "config", "--client", "vscode", "--write"); err != nil {
+			t.Fatalf("mcp config vscode --write failed: %v", err)
+		}
+		vsRaw, err := os.ReadFile(vsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var vsJSON map[string]interface{}
+		if err := json.Unmarshal(vsRaw, &vsJSON); err != nil {
+			t.Fatalf("invalid vscode mcp.json: %v", err)
+		}
+		servers, ok := vsJSON["servers"].(map[string]interface{})
+		if !ok || servers["other"] == nil || servers["skipper"] == nil {
+			t.Errorf("expected both 'other' and 'skipper' in vscode servers: %+v", vsJSON["servers"])
+		}
+
+		// 2. Antigravity: default path ~/.gemini/config/mcp_config.json
+		resetGlobals(t)
+		if _, _, err := executeCLI(t, "mcp", "config", "--client", "antigravity", "--write"); err != nil {
+			t.Fatalf("mcp config antigravity --write failed: %v", err)
+		}
+		agyPath := filepath.Join(tmpHome, ".gemini", "config", "mcp_config.json")
+		agyRaw, err := os.ReadFile(agyPath)
+		if err != nil {
+			t.Fatalf("expected antigravity config at %s: %v", agyPath, err)
+		}
+		var agyJSON map[string]interface{}
+		if err := json.Unmarshal(agyRaw, &agyJSON); err != nil {
+			t.Fatalf("invalid antigravity mcp_config.json: %v", err)
+		}
+		if agyServers, ok := agyJSON["mcpServers"].(map[string]interface{}); !ok || agyServers["skipper"] == nil {
+			t.Errorf("expected mcpServers.skipper in antigravity config: %+v", agyJSON)
+		}
+
+		// 3. Windsurf: default path ~/.codeium/windsurf/mcp_config.json
+		resetGlobals(t)
+		if _, _, err := executeCLI(t, "mcp", "config", "--client", "windsurf", "--write"); err != nil {
+			t.Fatalf("mcp config windsurf --write failed: %v", err)
+		}
+		wsPath := filepath.Join(tmpHome, ".codeium", "windsurf", "mcp_config.json")
+		if _, err := os.Stat(wsPath); err != nil {
+			t.Fatalf("expected windsurf config at %s: %v", wsPath, err)
+		}
+
+		// 4. Codex: print + TOML append + idempotent update
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "mcp", "config", "--client", "codex")
+		if err != nil {
+			t.Fatalf("mcp config codex failed: %v", err)
+		}
+		if !strings.Contains(out, `[mcp_servers.skipper]`) || !strings.Contains(out, `args = ["mcp"]`) {
+			t.Errorf("unexpected codex config output:\n%s", out)
+		}
+		codexPath := filepath.Join(tmpHome, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(codexPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		existingToml := "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other-mcp\"\n"
+		if err := os.WriteFile(codexPath, []byte(existingToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resetGlobals(t)
+		if _, _, err := executeCLI(t, "mcp", "config", "--client", "codex", "--write"); err != nil {
+			t.Fatalf("mcp config codex --write append failed: %v", err)
+		}
+		resetGlobals(t)
+		if _, _, err := executeCLI(t, "mcp", "config", "--client", "codex", "--write", "--binary", `C:\tools\skipper.exe`); err != nil {
+			t.Fatalf("mcp config codex --write update failed: %v", err)
+		}
+		codexRaw, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		codexStr := string(codexRaw)
+		if strings.Count(codexStr, "[mcp_servers.skipper]") != 1 {
+			t.Errorf("expected exactly 1 [mcp_servers.skipper] section, got:\n%s", codexStr)
+		}
+		if !strings.Contains(codexStr, "[mcp_servers.other]") || !strings.Contains(codexStr, `C:\\tools\\skipper.exe`) {
+			t.Errorf("expected preserved [mcp_servers.other] and updated binary path, got:\n%s", codexStr)
+		}
+	})
+
 	t.Run("mcp skill prints embedded SKILL.md and writes --out", func(t *testing.T) {
 		resetGlobals(t)
 		dir := chdirTemp(t)

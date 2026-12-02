@@ -61,7 +61,7 @@ skipper down -v
 | **Deploy & GitOps** | `skipper manifest`, `skipper deploy`, `skipper rollback`, `skipper gitops export`, `skipper context` | Canary/Blue-Green rollouts, live rollbacks, drift checks, ArgoCD/Flux |
 | **Security & SBOM** | `skipper scan`, `skipper sbom`, `skipper sign`, `skipper policy-check`, `skipper secret` | Trivy/Scout scans, CycloneDX/SPDX SBOMs, Cosign, Vault/AWS/GCP sync |
 | **Diagnostics & FinOps** | `skipper diagnose`, `skipper debug --ephemeral`, `skipper time-travel`, `skipper rightsize`, `skipper observe` | Crash root-cause matrix, debug sandboxes, audit ledger, P95 sizing |
-| **AI & Automation** | `skipper mcp`, `skipper mcp config`, `skipper mcp skill`, `skipper explain`, `--format json` | 10-tool stdio MCP server for OpenCode, Claude Desktop, Cursor, and Antigravity, plus strict JSON output |
+| **AI & Automation** | `skipper mcp`, `skipper mcp config`, `skipper mcp skill`, `skipper explain`, `--format json` | 10-tool stdio MCP server for OpenCode, Claude, Cursor, Windsurf, Antigravity, VS Code, and Codex, plus strict JSON output |
 
 See the full **[CLI Reference Manual](docs/cli-reference.md)** for all 28 commands, flags, and examples.
 
@@ -82,7 +82,17 @@ When a directory has no `Dockerfile`, `skipper build` auto-detects your stack:
 
 - **Global `--format json` & `--dry-run`**: Emits clean, machine-parsable JSON on `stdout` while routing progress banners to `stderr`, and previews exact create/stop/delete plans across `build`, `up`, `down`, `deploy`, `rollback`, `local`, `sign`, and `debug --ephemeral` before anything happens.
 - **Actionable Remediations**: Diagnostic and policy failures return a structured `remediationCmd`.
-- **Official MCP Server & Introspection**: `skipper mcp` exposes 10 operational tools over stdio for **OpenCode**, Claude Desktop, Cursor, Windsurf, and Antigravity. Generate client configs with `skipper mcp config --client opencode` (or `--write`), export the agent guide via `skipper mcp skill`, and output the embedded `skipper.yaml` JSON Schema with `skipper explain --schema`. See [CLI Reference Manual](docs/cli-reference.md#5-ai-agent--mcp-integrations).
+- **Official MCP Server & Introspection**: `skipper mcp` exposes 10 annotated operational tools over stdio (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) for **OpenCode**, **Claude Code / Desktop**, **Cursor**, **Windsurf**, **Antigravity**, **VS Code (Copilot)**, and **Codex**. Export the agent guide via `skipper mcp skill`, and output the embedded `skipper.yaml` JSON Schema with `skipper explain --schema`. See [CLI Reference Manual](docs/cli-reference.md#5-ai-agent--mcp-integrations).
+
+| AI Agent | One-line MCP setup | Default `--write` path |
+| :--- | :--- | :--- |
+| **OpenCode** | `skipper mcp config --client opencode --write` | `opencode.json` |
+| **Claude Code** | `skipper mcp config --client claude --write` | `.mcp.json` |
+| **Cursor** | `skipper mcp config --client cursor --write` | `.cursor/mcp.json` |
+| **VS Code (Copilot)** | `skipper mcp config --client vscode --write` | `.vscode/mcp.json` |
+| **Antigravity** | `skipper mcp config --client antigravity --write` | `~/.gemini/config/mcp_config.json` |
+| **Windsurf** | `skipper mcp config --client windsurf --write` | `~/.codeium/windsurf/mcp_config.json` |
+| **Codex CLI** | `skipper mcp config --client codex --write` | `~/.codex/config.toml` |
 
 ---
 

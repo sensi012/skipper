@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sensi012/skipper/pkg/mcp"
@@ -23,13 +24,13 @@ func newMCPConfigCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "config",
-		Short: "Print or write MCP client configuration for OpenCode, Claude, Cursor, Windsurf, or Antigravity",
+		Short: "Print or write MCP client configuration for OpenCode, Claude, Cursor, Windsurf, Antigravity, VS Code, or Codex",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			normalizedClient := strings.ToLower(strings.TrimSpace(client))
 			switch normalizedClient {
-			case "opencode", "claude", "cursor", "windsurf", "antigravity":
+			case "opencode", "claude", "cursor", "windsurf", "antigravity", "vscode", "codex":
 			default:
-				return fmt.Errorf("unsupported MCP client %q: supported clients are opencode, claude, cursor, windsurf, antigravity", client)
+				return fmt.Errorf("unsupported MCP client %q: supported clients are opencode, claude, cursor, windsurf, antigravity, vscode, codex", client)
 			}
 
 			bin := strings.TrimSpace(binary)
@@ -38,6 +39,10 @@ func newMCPConfigCmd() *cobra.Command {
 			}
 
 			if !write {
+				if normalizedClient == "codex" {
+					_, err := io.WriteString(cmd.OutOrStdout(), formatCodexTOMLBlock(bin)+"\n")
+					return err
+				}
 				payload := buildMCPConfigPayload(normalizedClient, bin)
 				data, err := json.MarshalIndent(payload, "", "  ")
 				if err != nil {
@@ -49,6 +54,14 @@ func newMCPConfigCmd() *cobra.Command {
 
 			targetPath, err := resolveMCPConfigOutPath(normalizedClient, outPath)
 			if err != nil {
+				return err
+			}
+
+			if normalizedClient == "codex" {
+				if err := writeCodexTOMLConfig(targetPath, bin); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "==> Wrote Skipper MCP config for %s to %s\n", normalizedClient, targetPath)
 				return err
 			}
 
@@ -70,7 +83,7 @@ func newMCPConfigCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&client, "client", "opencode", "Target MCP client: opencode, claude, cursor, windsurf, or antigravity")
+	cmd.Flags().StringVar(&client, "client", "opencode", "Target MCP client: opencode, claude, cursor, windsurf, antigravity, vscode, or codex")
 	cmd.Flags().StringVar(&binary, "binary", "skipper", "Skipper binary path or name to invoke")
 	cmd.Flags().BoolVar(&write, "write", false, "Write or merge configuration into target config file")
 	cmd.Flags().StringVar(&outPath, "out", "", "Target config file path when --write is set")
@@ -83,7 +96,7 @@ func newMCPSkillCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "skill",
-		Short: "Print or export the Skipper SKILL.md guide for AI coding agents (OpenCode, Claude, Cursor, Antigravity)",
+		Short: "Print or export the Skipper SKILL.md guide for AI coding agents (OpenCode, Claude, Cursor, Antigravity, Windsurf, VS Code, Codex)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := strings.TrimSpace(outPath)
 			if target == "" {
@@ -107,18 +120,26 @@ func newMCPSkillCmd() *cobra.Command {
 }
 
 func buildMCPConfigPayload(client, binary string) map[string]interface{} {
-	if client == "opencode" {
+	switch client {
+	case "opencode":
 		return map[string]interface{}{
 			"$schema": openCodeSchemaURL,
 			"mcp": map[string]interface{}{
 				"skipper": openCodeSkipperEntry(binary),
 			},
 		}
-	}
-	return map[string]interface{}{
-		"mcpServers": map[string]interface{}{
-			"skipper": standardSkipperEntry(binary),
-		},
+	case "vscode":
+		return map[string]interface{}{
+			"servers": map[string]interface{}{
+				"skipper": vsCodeSkipperEntry(binary),
+			},
+		}
+	default:
+		return map[string]interface{}{
+			"mcpServers": map[string]interface{}{
+				"skipper": standardSkipperEntry(binary),
+			},
+		}
 	}
 }
 
@@ -137,6 +158,18 @@ func standardSkipperEntry(binary string) map[string]interface{} {
 	}
 }
 
+func vsCodeSkipperEntry(binary string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":    "stdio",
+		"command": binary,
+		"args":    []string{"mcp"},
+	}
+}
+
+func formatCodexTOMLBlock(binary string) string {
+	return fmt.Sprintf("[mcp_servers.skipper]\ncommand = %s\nargs = [\"mcp\"]", strconv.Quote(binary))
+}
+
 func resolveMCPConfigOutPath(client, outPath string) (string, error) {
 	if trimmed := strings.TrimSpace(outPath); trimmed != "" {
 		return trimmed, nil
@@ -148,11 +181,84 @@ func resolveMCPConfigOutPath(client, outPath string) (string, error) {
 		return ".mcp.json", nil
 	case "cursor":
 		return filepath.Join(".cursor", "mcp.json"), nil
-	case "windsurf", "antigravity":
-		return "", fmt.Errorf("--out is required when using --write with client %q", client)
+	case "vscode":
+		return filepath.Join(".vscode", "mcp.json"), nil
+	case "antigravity":
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("resolve home directory for %s config: %w", client, err)
+		}
+		return filepath.Join(home, ".gemini", "config", "mcp_config.json"), nil
+	case "windsurf":
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("resolve home directory for %s config: %w", client, err)
+		}
+		return filepath.Join(home, ".codeium", "windsurf", "mcp_config.json"), nil
+	case "codex":
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("resolve home directory for %s config: %w", client, err)
+		}
+		return filepath.Join(home, ".codex", "config.toml"), nil
 	default:
 		return "", fmt.Errorf("unsupported MCP client %q", client)
 	}
+}
+
+func writeCodexTOMLConfig(path, binary string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read existing config %s: %w", path, err)
+	}
+	merged := mergeCodexTOML(string(raw), binary)
+	if err := ensureParentDir(path); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, []byte(merged), 0o644); err != nil {
+		return fmt.Errorf("write config file %s: %w", path, err)
+	}
+	return nil
+}
+
+func mergeCodexTOML(existing, binary string) string {
+	block := formatCodexTOMLBlock(binary)
+	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
+	if strings.TrimSpace(normalized) == "" {
+		return block + "\n"
+	}
+
+	lines := strings.Split(normalized, "\n")
+	startIdx := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "[mcp_servers.skipper]" {
+			startIdx = i
+			break
+		}
+	}
+
+	if startIdx == -1 {
+		trimmed := strings.TrimRight(normalized, "\n")
+		return trimmed + "\n\n" + block + "\n"
+	}
+
+	endIdx := len(lines)
+	for i := startIdx + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			endIdx = i
+			break
+		}
+	}
+
+	var out []string
+	out = append(out, lines[:startIdx]...)
+	out = append(out, strings.Split(block, "\n")...)
+	if endIdx < len(lines) {
+		out = append(out, "")
+		out = append(out, lines[endIdx:]...)
+	}
+	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
 }
 
 func loadExistingMCPConfig(path string) (map[string]interface{}, error) {
@@ -179,13 +285,17 @@ func loadExistingMCPConfig(path string) (map[string]interface{}, error) {
 func mergeSkipperMCPConfig(root map[string]interface{}, client, binary, targetPath string) error {
 	sectionKey := "mcpServers"
 	var entry map[string]interface{}
-	if client == "opencode" {
+	switch client {
+	case "opencode":
 		sectionKey = "mcp"
 		if _, ok := root["$schema"]; !ok {
 			root["$schema"] = openCodeSchemaURL
 		}
 		entry = openCodeSkipperEntry(binary)
-	} else {
+	case "vscode":
+		sectionKey = "servers"
+		entry = vsCodeSkipperEntry(binary)
+	default:
 		entry = standardSkipperEntry(binary)
 	}
 
