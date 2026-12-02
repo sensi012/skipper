@@ -1872,6 +1872,21 @@ func TestJSONHygieneAndEnvContracts(t *testing.T) {
 		}
 	})
 
+	t.Run("secret sync --help does not leak VAULT_TOKEN from environment", func(t *testing.T) {
+		const secretSentinel = "super-secret-do-not-leak"
+		t.Setenv("VAULT_TOKEN", secretSentinel)
+		t.Setenv("VAULT_ADDR", "https://vault.example.internal:8200")
+
+		resetGlobals(t)
+		out, errOut, err := executeCLI(t, "secret", "sync", "--help")
+		if err != nil {
+			t.Fatalf("secret sync --help failed: %v", err)
+		}
+		if strings.Contains(out, secretSentinel) || strings.Contains(errOut, secretSentinel) {
+			t.Fatalf("secret sync --help leaked VAULT_TOKEN in output:\nstdout:\n%s\nstderr:\n%s", out, errOut)
+		}
+	})
+
 	t.Run("invalid flags, unknown subcommands, and port-forward arg contracts", func(t *testing.T) {
 		resetGlobals(t)
 		if _, _, err := executeCLI(t, "--nonexistent-flag"); err == nil {
