@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os/exec"
@@ -154,6 +155,60 @@ func (k *KubernetesAdapter) Logs(ctx context.Context, workloadName string, opts 
 	return cmd.Run()
 }
 
+type k8sPodList struct {
+	Items []k8sPod `json:"items"`
+}
+
+type k8sPod struct {
+	Metadata struct {
+		Name              string `json:"name"`
+		DeletionTimestamp string `json:"deletionTimestamp,omitempty"`
+	} `json:"metadata"`
+	Status struct {
+		Phase string `json:"phase"`
+	} `json:"status"`
+}
+
+// selectPodFromKubectlOutput picks the best pod from `kubectl get pods -o json` output:
+// 1. First non-terminating (deletionTimestamp == "") Running pod
+// 2. First non-terminating pod
+// 3. First pod with a non-empty name
+// For compatibility with plain-text mocks, a single-token non-JSON line is also accepted.
+func selectPodFromKubectlOutput(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var list k8sPodList
+		if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+			return "", err
+		}
+		for _, pod := range list.Items {
+			name := strings.TrimSpace(pod.Metadata.Name)
+			if name != "" && strings.TrimSpace(pod.Metadata.DeletionTimestamp) == "" && strings.EqualFold(strings.TrimSpace(pod.Status.Phase), "Running") {
+				return name, nil
+			}
+		}
+		for _, pod := range list.Items {
+			name := strings.TrimSpace(pod.Metadata.Name)
+			if name != "" && strings.TrimSpace(pod.Metadata.DeletionTimestamp) == "" {
+				return name, nil
+			}
+		}
+		for _, pod := range list.Items {
+			if name := strings.TrimSpace(pod.Metadata.Name); name != "" {
+				return name, nil
+			}
+		}
+		return "", nil
+	}
+	if !strings.ContainsAny(trimmed, " \t\r\n") {
+		return trimmed, nil
+	}
+	return "", fmt.Errorf("unexpected kubectl pod output: %s", trimmed)
+}
+
 func (k *KubernetesAdapter) Debug(ctx context.Context, opts DebugOptions, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if err := validateOptionalSafeArg("namespace", k.Namespace); err != nil {
 		return 1, err
@@ -173,13 +228,20 @@ func (k *KubernetesAdapter) Debug(ctx context.Context, opts DebugOptions, stdin 
 	// Native ephemeral container debug session
 	targetPod := opts.TargetPod
 	if targetPod == "" {
-		// Discover first running pod for deployment
-		cmd := k.command(ctx, "kubectl", "get", "pods", "-l", fmt.Sprintf("app=%s", opts.WorkloadName), "-n", k.Namespace, "-o", "jsonpath={.items[0].metadata.name}")
+		// Discover best non-terminating running pod for deployment
+		cmd := k.command(ctx, "kubectl", "get", "pods", "-l", fmt.Sprintf("app=%s", opts.WorkloadName), "-n", k.Namespace, "-o", "json")
 		out, err := cmd.CombinedOutput()
-		if err != nil || strings.TrimSpace(string(out)) == "" {
+		if err != nil {
 			return 1, fmt.Errorf("no pods found to attach debug session: %s", string(out))
 		}
-		targetPod = strings.TrimSpace(string(out))
+		selectedPod, selErr := selectPodFromKubectlOutput(string(out))
+		if selErr != nil || selectedPod == "" {
+			return 1, fmt.Errorf("no pods found to attach debug session: %s", string(out))
+		}
+		if err := validateSafeArg("target pod", selectedPod); err != nil {
+			return 1, err
+		}
+		targetPod = selectedPod
 	}
 
 	image := opts.DebugImage

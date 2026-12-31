@@ -222,6 +222,9 @@ func discoverNativeComponents(target string) ([]SBOMComponent, error) {
 	if pyComps, err := parseRequirementsTxt(filepath.Join(target, "requirements.txt")); err == nil {
 		components = append(components, pyComps...)
 	}
+	if pyprojComps, err := parsePyprojectToml(filepath.Join(target, "pyproject.toml")); err == nil {
+		components = append(components, pyprojComps...)
+	}
 
 	sort.Slice(components, func(i, j int) bool {
 		if components[i].Ecosystem != components[j].Ecosystem {
@@ -385,6 +388,378 @@ func parseRequirementsTxt(path string) ([]SBOMComponent, error) {
 		})
 	}
 	return comps, scanner.Err()
+}
+
+func parsePyprojectToml(path string) ([]SBOMComponent, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var comps []SBOMComponent
+	var section string
+	inProjectDeps := false
+	var depsBuf strings.Builder
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(stripTOMLComment(scanner.Text()))
+		if line == "" {
+			continue
+		}
+
+		if inProjectDeps {
+			if closeIdx := findClosingBracketOutsideQuotes(line); closeIdx != -1 {
+				depsBuf.WriteString(line[:closeIdx])
+				for _, item := range extractTOMLQuotedStrings(depsBuf.String()) {
+					if c, ok := parsePEP508Dependency(item); ok {
+						comps = append(comps, c)
+					}
+				}
+				depsBuf.Reset()
+				inProjectDeps = false
+			} else {
+				depsBuf.WriteString(line)
+				depsBuf.WriteByte('\n')
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+
+		switch section {
+		case "project":
+			eqIdx := strings.Index(line, "=")
+			if eqIdx == -1 {
+				continue
+			}
+			key := strings.TrimSpace(line[:eqIdx])
+			if key != "dependencies" {
+				continue
+			}
+			val := strings.TrimSpace(line[eqIdx+1:])
+			if !strings.HasPrefix(val, "[") {
+				continue
+			}
+			rest := val[1:]
+			if closeIdx := findClosingBracketOutsideQuotes(rest); closeIdx != -1 {
+				for _, item := range extractTOMLQuotedStrings(rest[:closeIdx]) {
+					if c, ok := parsePEP508Dependency(item); ok {
+						comps = append(comps, c)
+					}
+				}
+			} else {
+				inProjectDeps = true
+				depsBuf.Reset()
+				depsBuf.WriteString(rest)
+				depsBuf.WriteByte('\n')
+			}
+
+		case "tool.poetry.dependencies":
+			eqIdx := strings.Index(line, "=")
+			if eqIdx == -1 {
+				continue
+			}
+			name := unquoteTOMLKey(strings.TrimSpace(line[:eqIdx]))
+			if bracketIdx := strings.Index(name, "["); bracketIdx != -1 {
+				name = strings.TrimSpace(name[:bracketIdx])
+			}
+			if name == "" || strings.EqualFold(name, "python") {
+				continue
+			}
+			version := extractPoetryVersion(strings.TrimSpace(line[eqIdx+1:]))
+			comps = append(comps, SBOMComponent{
+				Name:      name,
+				Version:   version,
+				Type:      "library",
+				Ecosystem: "pypi",
+				PURL:      fmt.Sprintf("pkg:pypi/%s@%s", name, version),
+			})
+		}
+	}
+
+	return comps, scanner.Err()
+}
+
+func stripTOMLComment(line string) string {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func findClosingBracketOutsideQuotes(s string) int {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			return i
+		}
+	}
+	return -1
+}
+
+func extractTOMLQuotedStrings(s string) []string {
+	var out []string
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch == '"' {
+			i++
+			var b strings.Builder
+			escaped := false
+			for i < len(s) {
+				c := s[i]
+				if escaped {
+					b.WriteByte(c)
+					escaped = false
+					i++
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					i++
+					continue
+				}
+				if c == '"' {
+					i++
+					break
+				}
+				b.WriteByte(c)
+				i++
+			}
+			out = append(out, b.String())
+			continue
+		}
+		if ch == '\'' {
+			i++
+			start := i
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			out = append(out, s[start:i])
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+func parsePEP508Dependency(raw string) (SBOMComponent, bool) {
+	spec := strings.TrimSpace(raw)
+	if spec == "" {
+		return SBOMComponent{}, false
+	}
+	if idx := strings.Index(spec, ";"); idx != -1 {
+		spec = strings.TrimSpace(spec[:idx])
+	}
+	if spec == "" {
+		return SBOMComponent{}, false
+	}
+
+	ops := []string{"===", "==", ">=", "<=", "~=", "!=", ">", "<"}
+	bestIdx := -1
+	bestOp := ""
+	for _, op := range ops {
+		if idx := strings.Index(spec, op); idx != -1 {
+			if bestIdx == -1 || idx < bestIdx || (idx == bestIdx && len(op) > len(bestOp)) {
+				bestIdx = idx
+				bestOp = op
+			}
+		}
+	}
+
+	namePart := spec
+	version := "unknown"
+	if bestIdx != -1 {
+		namePart = strings.TrimSpace(spec[:bestIdx])
+		namePart = strings.TrimSpace(strings.TrimSuffix(namePart, "("))
+		verPart := strings.TrimSpace(spec[bestIdx+len(bestOp):])
+		if comma := strings.Index(verPart, ","); comma != -1 {
+			verPart = strings.TrimSpace(verPart[:comma])
+		}
+		verPart = strings.TrimSpace(strings.TrimSuffix(verPart, ")"))
+		if verPart != "" {
+			version = verPart
+		}
+	}
+
+	if atIdx := strings.Index(namePart, "@"); atIdx != -1 {
+		namePart = strings.TrimSpace(namePart[:atIdx])
+	}
+	if bracketIdx := strings.Index(namePart, "["); bracketIdx != -1 {
+		namePart = strings.TrimSpace(namePart[:bracketIdx])
+	}
+	if namePart == "" {
+		return SBOMComponent{}, false
+	}
+
+	return SBOMComponent{
+		Name:      namePart,
+		Version:   version,
+		Type:      "library",
+		Ecosystem: "pypi",
+		PURL:      fmt.Sprintf("pkg:pypi/%s@%s", namePart, version),
+	}, true
+}
+
+func unquoteTOMLKey(k string) string {
+	if len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
+		return strings.TrimSpace(k[1 : len(k)-1])
+	}
+	return k
+}
+
+func extractPoetryVersion(rawVal string) string {
+	if rawVal == "" {
+		return "unknown"
+	}
+	if rawVal[0] == '"' || rawVal[0] == '\'' {
+		if strs := extractTOMLQuotedStrings(rawVal); len(strs) > 0 {
+			return normalizePoetryVersion(strs[0])
+		}
+		return "unknown"
+	}
+	if strings.HasPrefix(rawVal, "{") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(rawVal, "{"), "}")
+		for _, field := range splitTOMLTableFields(inner) {
+			eqIdx := strings.Index(field, "=")
+			if eqIdx == -1 {
+				continue
+			}
+			k := unquoteTOMLKey(strings.TrimSpace(field[:eqIdx]))
+			if k == "version" {
+				v := strings.TrimSpace(field[eqIdx+1:])
+				if strs := extractTOMLQuotedStrings(v); len(strs) > 0 {
+					return normalizePoetryVersion(strs[0])
+				}
+			}
+		}
+	}
+	return "unknown"
+}
+
+func splitTOMLTableFields(s string) []string {
+	var fields []string
+	var start int
+	inDouble := false
+	inSingle := false
+	escaped := false
+	bracketDepth := 0
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ',':
+			if bracketDepth == 0 {
+				fields = append(fields, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	fields = append(fields, s[start:])
+	return fields
+}
+
+func normalizePoetryVersion(ver string) string {
+	v := strings.TrimSpace(ver)
+	if comma := strings.Index(v, ","); comma != -1 {
+		v = strings.TrimSpace(v[:comma])
+	}
+	v = strings.TrimSpace(strings.TrimLeft(v, "^~>=<!"))
+	if v == "" || v == "*" {
+		return "unknown"
+	}
+	return v
 }
 
 func renderNativeSBOM(target string, format SBOMFormat, components []SBOMComponent) ([]byte, error) {

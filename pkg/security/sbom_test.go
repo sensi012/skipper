@@ -255,3 +255,169 @@ func TestSBOMGenerator_ExternalTools(t *testing.T) {
 		}
 	})
 }
+
+func TestSBOMGenerator_PyprojectToml(t *testing.T) {
+	noToolsGen := &SBOMGenerator{
+		runCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return nil, errors.New("tool not installed")
+		},
+	}
+
+	t.Run("PEP 621 inline dependencies", func(t *testing.T) {
+		dir := t.TempDir()
+		pyproject := `[project]
+name = "inline-svc"
+version = "0.1.0"
+dependencies = ["fastapi>=0.110.0", "uvicorn[standard]==0.27.1", "requests"] # inline comment
+`
+		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := noToolsGen.Generate(context.Background(), SBOMOptions{
+			Target: dir,
+			Format: FormatCycloneDX,
+		})
+		if err != nil {
+			t.Fatalf("Generate failed: %v", err)
+		}
+		if report.Tool != "skipper-native" || report.ComponentCount != 3 {
+			t.Fatalf("expected 3 components via skipper-native, got tool=%s count=%d", report.Tool, report.ComponentCount)
+		}
+		docStr := string(report.Document)
+		for _, wantPURL := range []string{
+			"pkg:pypi/fastapi@0.110.0",
+			"pkg:pypi/uvicorn@0.27.1",
+			"pkg:pypi/requests@unknown",
+		} {
+			if !strings.Contains(docStr, wantPURL) {
+				t.Errorf("expected PURL %q in SBOM:\n%s", wantPURL, docStr)
+			}
+		}
+	})
+
+	t.Run("PEP 621 multiline dependencies with comments, extras, and all operators", func(t *testing.T) {
+		dir := t.TempDir()
+		pyproject := `[project]
+name = "orders-api"
+requires-python = ">=3.12"
+dynamic = ["version"]
+dependencies = [
+    "flask==3.0.2", # exact pin
+    "httpx>=0.27.0,<1.0",
+    "urllib3<=2.2.1",
+    'pydantic~=2.6.0',
+    "click!=8.1.0",
+    "attrs>23.1.0",
+    "typing-extensions<5.0",
+    'gunicorn[gthread,gevent]>=21.2.0; python_version >= "3.10"',
+    # "ignored-commented-pkg==9.9.9",
+    "boto3", # trailing comment with ] bracket
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+`
+		if _, err := parsePyprojectToml(filepath.Join(dir, "pyproject.toml")); err == nil {
+			t.Fatal("expected error for missing pyproject.toml")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		comps, err := parsePyprojectToml(filepath.Join(dir, "pyproject.toml"))
+		if err != nil {
+			t.Fatalf("parsePyprojectToml failed: %v", err)
+		}
+
+		got := make(map[string]SBOMComponent, len(comps))
+		for _, c := range comps {
+			if c.Ecosystem != "pypi" || c.Type != "library" {
+				t.Fatalf("unexpected ecosystem/type on %+v", c)
+			}
+			got[c.Name] = c
+		}
+
+		if _, exists := got["ignored-commented-pkg"]; exists {
+			t.Fatalf("commented dependency should not be parsed: %+v", got["ignored-commented-pkg"])
+		}
+		if _, exists := got["setuptools"]; exists {
+			t.Fatalf("build-system requires should not be parsed as project dependency")
+		}
+		if _, exists := got["version"]; exists {
+			t.Fatalf("project.dynamic should not be parsed as dependency")
+		}
+
+		want := map[string]string{
+			"flask":             "3.0.2",
+			"httpx":             "0.27.0",
+			"urllib3":           "2.2.1",
+			"pydantic":          "2.6.0",
+			"click":             "8.1.0",
+			"attrs":             "23.1.0",
+			"typing-extensions": "5.0",
+			"gunicorn":          "21.2.0",
+			"boto3":             "unknown",
+		}
+		if len(got) != len(want) {
+			t.Fatalf("expected %d components, got %d: %+v", len(want), len(got), got)
+		}
+		for name, wantVer := range want {
+			c, ok := got[name]
+			if !ok {
+				t.Fatalf("missing component %q in %+v", name, got)
+			}
+			wantPURL := "pkg:pypi/" + name + "@" + wantVer
+			if c.Version != wantVer || c.PURL != wantPURL {
+				t.Errorf("component %q = (ver=%q, purl=%q), want (ver=%q, purl=%q)", name, c.Version, c.PURL, wantVer, wantPURL)
+			}
+		}
+	})
+
+	t.Run("Poetry dependencies ignore python and parse string/table specs", func(t *testing.T) {
+		dir := t.TempDir()
+		pyproject := `[tool.poetry]
+name = "poetry-svc"
+version = "0.1.0"
+
+[tool.poetry.dependencies]
+python = "^3.12"
+fastapi = "^0.110.0"
+pydantic = "~2.6.1"
+uvicorn = {extras = ["standard"], version = "^0.27.1"}
+httpx = ">=0.25.0, <0.28.0"
+requests = "*"
+local-pkg = {path = "../local-pkg"}
+`
+		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		report, err := noToolsGen.Generate(context.Background(), SBOMOptions{
+			Target: dir,
+			Format: FormatCycloneDX,
+		})
+		if err != nil {
+			t.Fatalf("Generate failed: %v", err)
+		}
+		if report.ComponentCount != 6 {
+			t.Fatalf("expected 6 Poetry components (excluding python), got %d", report.ComponentCount)
+		}
+		docStr := string(report.Document)
+		if strings.Contains(docStr, "pkg:pypi/python@") {
+			t.Fatalf("python runtime constraint must be ignored:\n%s", docStr)
+		}
+		for _, wantPURL := range []string{
+			"pkg:pypi/fastapi@0.110.0",
+			"pkg:pypi/pydantic@2.6.1",
+			"pkg:pypi/uvicorn@0.27.1",
+			"pkg:pypi/httpx@0.25.0",
+			"pkg:pypi/requests@unknown",
+			"pkg:pypi/local-pkg@unknown",
+		} {
+			if !strings.Contains(docStr, wantPURL) {
+				t.Errorf("expected PURL %q in Poetry SBOM:\n%s", wantPURL, docStr)
+			}
+		}
+	})
+}

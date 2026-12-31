@@ -156,3 +156,58 @@ func TestEphemeralSandboxDockerAndDryRun(t *testing.T) {
 		}
 	})
 }
+
+func TestEphemeralSandboxPodSelection(t *testing.T) {
+	t.Run("prefers healthy Running pod over Terminating and Failed pods", func(t *testing.T) {
+		podsJSON := `{"items":[
+			{"metadata":{"name":"orders-term","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}},
+			{"metadata":{"name":"orders-failed"},"status":{"phase":"Failed"}},
+			{"metadata":{"name":"orders-healthy"},"status":{"phase":"Running"}}
+		]}`
+		var calls [][]string
+		launcher := NewEphemeralSandboxLauncher(nil)
+		launcher.execCommand = makeFakeExec([]fakeStep{{stdout: podsJSON, exitCode: 0}}, &calls)
+
+		bin, args, target, err := launcher.BuildCommand(context.Background(), EphemeralSandboxOptions{
+			WorkloadName: "orders",
+			Namespace:    "prod",
+			Runtime:      "kubernetes",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand failed: %v", err)
+		}
+		if bin != "kubectl" || target != "orders-healthy" {
+			t.Fatalf("expected kubectl/orders-healthy, got %s/%s", bin, target)
+		}
+		if len(calls) != 1 || strings.Join(calls[0], " ") != "kubectl get pods -l app=orders -n prod -o json" {
+			t.Fatalf("expected -o json pod query, got %v", calls)
+		}
+		if !strings.Contains(strings.Join(args, " "), "debug -it orders-healthy -n prod") {
+			t.Fatalf("unexpected debug args: %v", args)
+		}
+	})
+
+	t.Run("falls back to non-terminating pod, then first pod, and errors on empty list", func(t *testing.T) {
+		launcher := NewEphemeralSandboxLauncher(nil)
+		launcher.execCommand = makeFakeExec([]fakeStep{{
+			stdout: `{"items":[{"metadata":{"name":"orders-term","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}},{"metadata":{"name":"orders-pending"},"status":{"phase":"Pending"}}]}`,
+		}}, nil)
+		_, _, target, err := launcher.BuildCommand(context.Background(), EphemeralSandboxOptions{WorkloadName: "orders"})
+		if err != nil || target != "orders-pending" {
+			t.Fatalf("expected orders-pending fallback, got %s (err=%v)", target, err)
+		}
+
+		launcher.execCommand = makeFakeExec([]fakeStep{{
+			stdout: `{"items":[{"metadata":{"name":"orders-term-only","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}}]}`,
+		}}, nil)
+		_, _, target, err = launcher.BuildCommand(context.Background(), EphemeralSandboxOptions{WorkloadName: "orders"})
+		if err != nil || target != "orders-term-only" {
+			t.Fatalf("expected orders-term-only fallback, got %s (err=%v)", target, err)
+		}
+
+		launcher.execCommand = makeFakeExec([]fakeStep{{stdout: `{"items":[]}`}}, nil)
+		if _, _, _, err := launcher.BuildCommand(context.Background(), EphemeralSandboxOptions{WorkloadName: "orders"}); err == nil || !strings.Contains(err.Error(), "no pods found") {
+			t.Fatalf("expected no pods found error, got %v", err)
+		}
+	})
+}

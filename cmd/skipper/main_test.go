@@ -1482,15 +1482,19 @@ func TestBuildCmdMultiServiceModes(t *testing.T) {
 }
 
 type stubRuntimeEngine struct {
-	name      string
-	initErr   error
-	deployErr error
-	statusErr error
-	stopErr   error
-	logsErr   error
-	debugCode int
-	debugErr  error
-	logText   string
+	name        string
+	initErr     error
+	deployErr   error
+	deployFn    func(ctx context.Context, spec *config.AppSpec) (*runtime.WorkloadStatus, error)
+	statusErr   error
+	statusState string
+	stopErr     error
+	logsErr     error
+	debugCode   int
+	debugErr    error
+	logText     string
+	lastTarget  string
+	stopped     []string
 }
 
 func (s *stubRuntimeEngine) Name() string {
@@ -1505,6 +1509,9 @@ func (s *stubRuntimeEngine) Initialize(ctx context.Context) error {
 }
 
 func (s *stubRuntimeEngine) Deploy(ctx context.Context, spec *config.AppSpec) (*runtime.WorkloadStatus, error) {
+	if s.deployFn != nil {
+		return s.deployFn(ctx, spec)
+	}
 	if s.deployErr != nil {
 		return nil, s.deployErr
 	}
@@ -1522,10 +1529,14 @@ func (s *stubRuntimeEngine) Status(ctx context.Context, workloadName string) (*r
 	if s.statusErr != nil {
 		return nil, s.statusErr
 	}
+	state := s.statusState
+	if state == "" {
+		state = "Running"
+	}
 	return &runtime.WorkloadStatus{
 		Name:      workloadName,
 		Target:    s.Name(),
-		State:     "Running",
+		State:     state,
 		Replicas:  2,
 		Available: 2,
 		CreatedAt: time.Now(),
@@ -1533,10 +1544,12 @@ func (s *stubRuntimeEngine) Status(ctx context.Context, workloadName string) (*r
 }
 
 func (s *stubRuntimeEngine) Stop(ctx context.Context, workloadName string) error {
+	s.stopped = append(s.stopped, workloadName)
 	return s.stopErr
 }
 
 func (s *stubRuntimeEngine) Logs(ctx context.Context, workloadName string, opts runtime.LogOptions, out io.Writer) error {
+	s.lastTarget = workloadName
 	if s.logsErr != nil {
 		return s.logsErr
 	}
@@ -1977,6 +1990,19 @@ func TestComposeLifecycleCmds(t *testing.T) {
 		resetGlobals(t)
 		setupThreeTierDir(t)
 
+		var builtTags []string
+		withFakeBuilder(t, func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			if name == "pack" {
+				return errors.New("no pack")
+			}
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-t" {
+					builtTags = append(builtTags, args[i+1])
+				}
+			}
+			return nil
+		})
+
 		var calls [][]string
 		withFakeComposeRunner(t, func(name string, args []string) composeExecStub {
 			joined := strings.Join(args, " ")
@@ -1986,7 +2012,7 @@ func TestComposeLifecycleCmds(t *testing.T) {
 			return composeExecStub{stdout: "compose progress line\n", stderr: "compose stderr info\n"}
 		}, &calls)
 
-		// Auto-compose `up --build` text mode
+		// Auto-compose `up --build` text mode (synthesizes Dockerfile for backend via Skipper builder)
 		out, _, err := executeCLI(t, "up", "--build")
 		if err != nil {
 			t.Fatalf("auto-compose up failed: %v\n%s", err, out)
@@ -1994,8 +2020,11 @@ func TestComposeLifecycleCmds(t *testing.T) {
 		if !strings.Contains(out, "No skipper.yaml found; using docker-compose.yml") || !strings.Contains(out, "SERVICE") || !strings.Contains(out, "backend") {
 			t.Errorf("unexpected compose up text output:\n%s", out)
 		}
-		if len(calls) < 2 || !strings.Contains(strings.Join(calls[0], " "), "compose -f docker-compose.yml up -d --build") {
-			t.Errorf("unexpected compose up exec calls: %v", calls)
+		if len(builtTags) != 2 {
+			t.Errorf("expected Skipper builder to build 2 services when backend lacks Dockerfile, got %v", builtTags)
+		}
+		if len(calls) < 2 || !strings.Contains(strings.Join(calls[0], " "), "compose -f docker-compose.yml up -d") || strings.Contains(strings.Join(calls[0], " "), "--build") {
+			t.Errorf("expected compose up without --build after Skipper builder step, got: %v", calls)
 		}
 
 		// Auto-compose `up --format json` strict JSON hygiene
@@ -2812,6 +2841,247 @@ func TestMCPConfigSkillAndNoCacheCLI(t *testing.T) {
 		}
 		if !strings.Contains(out, "build --no-cache") || !strings.Contains(out, "--force-recreate") {
 			t.Errorf("expected build --no-cache and --force-recreate in up --dry-run:\n%s", out)
+		}
+	})
+}
+
+func TestMilestone2DRegressions(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+
+	t.Run("compose up --build and --no-cache synthesize missing Dockerfiles and fail fast on build error", func(t *testing.T) {
+		resetGlobals(t)
+		dir := setupThreeTierDir(t)
+		projName := filepath.Base(dir)
+
+		var builderCmds [][]string
+		withFakeBuilder(t, func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			if name == "pack" {
+				return errors.New("no pack")
+			}
+			builderCmds = append(builderCmds, append([]string{name}, args...))
+			return nil
+		})
+
+		var composeCalls [][]string
+		withFakeComposeRunner(t, func(name string, args []string) composeExecStub {
+			return composeExecStub{stdout: ""}
+		}, &composeCalls)
+
+		// up --no-cache with missing backend/Dockerfile uses Skipper builder with --no-cache, skips runner.Build, and passes --force-recreate
+		out, _, err := executeCLI(t, "up", "--no-cache")
+		if err != nil {
+			t.Fatalf("up --no-cache failed: %v\n%s", err, out)
+		}
+		if len(builderCmds) != 2 {
+			t.Fatalf("expected 2 builder invocations, got %v", builderCmds)
+		}
+		for _, bc := range builderCmds {
+			joined := strings.Join(bc, " ")
+			if !strings.Contains(joined, "--no-cache") {
+				t.Errorf("expected --no-cache in builder command: %s", joined)
+			}
+		}
+		if !strings.Contains(strings.Join(builderCmds[0], " "), projName+"-backend:latest") && !strings.Contains(strings.Join(builderCmds[1], " "), projName+"-backend:latest") {
+			t.Errorf("expected default image tag %s-backend:latest in builder commands: %v", projName, builderCmds)
+		}
+		for _, cc := range composeCalls {
+			joined := strings.Join(cc, " ")
+			if strings.Contains(joined, " build") {
+				t.Errorf("did not expect docker compose build call when Skipper builder ran: %v", cc)
+			}
+		}
+		if len(composeCalls) == 0 || !strings.Contains(strings.Join(composeCalls[0], " "), "up -d --force-recreate") || strings.Contains(strings.Join(composeCalls[0], " "), "--build") {
+			t.Errorf("expected compose up -d --force-recreate without --build, got: %v", composeCalls)
+		}
+
+		// Failing build fails fast before runner.Up is called
+		resetGlobals(t)
+		composeCalls = nil
+		withFakeBuilder(t, func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			if name == "pack" {
+				return errors.New("no pack")
+			}
+			return errors.New("build boom")
+		})
+		_, _, err = executeCLI(t, "up", "--build")
+		if err == nil || !strings.Contains(err.Error(), "build failed for compose service") {
+			t.Fatalf("expected compose build failure, got: %v", err)
+		}
+		if len(composeCalls) != 0 {
+			t.Errorf("expected 0 compose calls when builder fails, got: %v", composeCalls)
+		}
+
+		// When all buildable services have Dockerfiles on disk, preserve standard runner.Build / compose up --build flow
+		resetGlobals(t)
+		_ = os.WriteFile(filepath.Join(dir, "backend", "Dockerfile"), []byte("FROM golang:1.25-alpine\n"), 0644)
+		builderCalled := false
+		withFakeBuilder(t, func(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) error {
+			builderCalled = true
+			return nil
+		})
+		composeCalls = nil
+		out, _, err = executeCLI(t, "up", "--build")
+		if err != nil {
+			t.Fatalf("standard compose up --build failed: %v\n%s", err, out)
+		}
+		if builderCalled {
+			t.Error("expected Skipper builder NOT to run when all Dockerfiles exist on disk")
+		}
+		if len(composeCalls) == 0 || !strings.Contains(strings.Join(composeCalls[0], " "), "up -d --build") {
+			t.Errorf("expected standard docker compose up -d --build, got: %v", composeCalls)
+		}
+	})
+
+	t.Run("zero-config depth-0 symmetry for logs and diagnose in Dockerfile dir", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		expectedName := filepath.Base(dir)
+		_ = os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM nginx:alpine\nEXPOSE 80\n"), 0644)
+
+		stub := &stubRuntimeEngine{name: "docker", logText: "depth0-log-line\n"}
+		withStubRuntime(t, stub)
+
+		out, _, err := executeCLI(t, "logs", "--tail", "5")
+		if err != nil {
+			t.Fatalf("depth-0 logs failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "depth0-log-line") || stub.lastTarget != expectedName {
+			t.Errorf("expected logs for %q with depth0-log-line, got target=%q out=%q", expectedName, stub.lastTarget, out)
+		}
+
+		// diagnose resolves depth-0 workload name
+		var inspectedTarget string
+		withFakeDiagEngine(t, func(name string, args []string) composeExecStub {
+			if len(args) >= 2 && args[0] == "inspect" {
+				inspectedTarget = args[1]
+				return composeExecStub{stdout: `[{"Name":"/` + expectedName + `","State":{"Status":"running","Running":true}}]`, exitCode: 0}
+			}
+			return composeExecStub{stdout: "ok\n", exitCode: 0}
+		})
+		resetGlobals(t)
+		out, _, err = executeCLI(t, "diagnose", "--format", "json")
+		if err != nil {
+			t.Fatalf("depth-0 diagnose failed: %v\n%s", err, out)
+		}
+		if inspectedTarget != expectedName {
+			t.Errorf("expected diagnose to inspect %q, got %q", expectedName, inspectedTarget)
+		}
+
+		// kubernetes runtime still requires workload name when no skipper.yaml exists
+		resetGlobals(t)
+		_, _, err = executeCLI(t, "-r", "kubernetes", "logs")
+		if err == nil || !strings.Contains(err.Error(), "workload name required") {
+			t.Fatalf("expected workload name required for kubernetes logs without config, got: %v", err)
+		}
+	})
+
+	t.Run("secret sync rejects push/pull for non-vault providers with explicit guidance", func(t *testing.T) {
+		for _, tc := range []struct {
+			provider  string
+			direction string
+		}{
+			{"aws", "push"},
+			{"aws", "pull"},
+			{"gcp", "push"},
+			{"gcp", "pull"},
+		} {
+			resetGlobals(t)
+			_, _, err := executeCLI(t, "secret", "sync", "--provider", tc.provider, "--direction", tc.direction)
+			want := fmt.Sprintf("--direction %s is only supported with --provider vault (use --external-secret / --direction manifest for %s)", tc.direction, tc.provider)
+			if err == nil || err.Error() != want {
+				t.Fatalf("expected %q for %s/%s, got: %v", want, tc.provider, tc.direction, err)
+			}
+		}
+	})
+
+	t.Run("runDiscoverUp cleans up started containers and created network on subsequent Deploy failure", func(t *testing.T) {
+		resetGlobals(t)
+		dir := chdirTemp(t)
+		_ = os.MkdirAll(filepath.Join(dir, "api"), 0755)
+		_ = os.MkdirAll(filepath.Join(dir, "web"), 0755)
+		_ = os.WriteFile(filepath.Join(dir, "api", "Dockerfile"), []byte("FROM alpine\nEXPOSE 8080\n"), 0644)
+		_ = os.WriteFile(filepath.Join(dir, "web", "Dockerfile"), []byte("FROM nginx:alpine\nEXPOSE 80\n"), 0644)
+
+		var netCmds [][]string
+		origExec := discoverExecCommand
+		discoverExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			netCmds = append(netCmds, append([]string{name}, args...))
+			cs := append([]string{"-test.run=TestComposeHelperProcess", "--", name}, args...)
+			cmd := exec.CommandContext(ctx, os.Args[0], cs...)
+			cmd.Env = append(os.Environ(), "GO_WANT_COMPOSE_HELPER=1", "COMPOSE_HELPER_EXIT=0")
+			return cmd
+		}
+		t.Cleanup(func() { discoverExecCommand = origExec })
+
+		projName := filepath.Base(dir)
+		deployCount := 0
+		stub := &stubRuntimeEngine{
+			name: "docker",
+			deployFn: func(ctx context.Context, spec *config.AppSpec) (*runtime.WorkloadStatus, error) {
+				deployCount++
+				if deployCount == 2 {
+					return nil, errors.New("port already allocated")
+				}
+				return &runtime.WorkloadStatus{
+					Name:      spec.Name,
+					Target:    "docker",
+					State:     "Running",
+					Replicas:  1,
+					Available: 1,
+				}, nil
+			},
+		}
+		withStubRuntime(t, stub)
+
+		_, _, err := executeCLI(t, "up", "--discover")
+		if err == nil || !strings.Contains(err.Error(), "port already allocated") {
+			t.Fatalf("expected second service deploy failure, got: %v", err)
+		}
+		expectedFirst := projName + "-api"
+		if len(stub.stopped) != 1 || stub.stopped[0] != expectedFirst {
+			t.Errorf("expected Stop(%q) cleanup on failure, got stopped=%v", expectedFirst, stub.stopped)
+		}
+		expectedNet := runtime.DockerNetworkName(projName)
+		foundRM := false
+		for _, c := range netCmds {
+			if strings.Join(c, " ") == "docker network rm "+expectedNet {
+				foundRM = true
+			}
+		}
+		if !foundRM {
+			t.Errorf("expected docker network rm %s on failure, got network cmds: %v", expectedNet, netCmds)
+		}
+	})
+
+	t.Run("kubernetes deploy wires RollbackFunc when unstubbed and preserves stubbed deploy auto-rollback", func(t *testing.T) {
+		resetGlobals(t)
+		stub := &stubRuntimeEngine{name: "kubernetes", statusState: "Degraded"}
+
+		targetRuntime = "docker"
+		if ctrl := buildDeployController(stub, nil); ctrl.RollbackFunc != nil {
+			t.Error("expected RollbackFunc to be nil for docker runtime")
+		}
+
+		targetRuntime = "kubernetes"
+		runtimeAdapterFactory = nil
+		if ctrl := buildDeployController(stub, nil); ctrl.RollbackFunc == nil {
+			t.Error("expected RollbackFunc to be wired for kubernetes runtime when runtimeAdapterFactory is nil")
+		}
+
+		dir := chdirTemp(t)
+		if err := os.WriteFile(filepath.Join(dir, "skipper.yaml"), []byte(sampleCompliantSpec), 0644); err != nil {
+			t.Fatal(err)
+		}
+		withStubRuntime(t, stub)
+		resetGlobals(t)
+		out, _, err := executeCLI(t, "-r", "kubernetes", "-n", "prod", "deploy", "--format", "json")
+		if err != nil {
+			t.Fatalf("stubbed kubernetes deploy failed: %v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, `"Phase": "RolledBack"`) {
+			t.Errorf("expected RolledBack phase from stubbed deploy, got:\n%s", out)
 		}
 	})
 }

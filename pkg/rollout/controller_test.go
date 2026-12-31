@@ -3,7 +3,9 @@ package rollout
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +14,8 @@ import (
 )
 
 type mockRuntimeEngine struct {
-	state string
+	state     string
+	statusErr error
 }
 
 func (m *mockRuntimeEngine) Name() string                         { return "mock" }
@@ -21,6 +24,9 @@ func (m *mockRuntimeEngine) Deploy(ctx context.Context, spec *config.AppSpec) (*
 	return &runtime.WorkloadStatus{Name: spec.Name, State: m.state}, nil
 }
 func (m *mockRuntimeEngine) Status(ctx context.Context, workloadName string) (*runtime.WorkloadStatus, error) {
+	if m.statusErr != nil {
+		return nil, m.statusErr
+	}
 	return &runtime.WorkloadStatus{Name: workloadName, State: m.state}, nil
 }
 func (m *mockRuntimeEngine) Stop(ctx context.Context, workloadName string) error { return nil }
@@ -103,4 +109,83 @@ func TestExecuteCanaryValidationAndCancellation(t *testing.T) {
 	}, nil); err == nil {
 		t.Error("expected timeout error during StepInterval wait")
 	}
+}
+
+func TestExecuteCanaryStatusErrorNotMaskedAsRollback(t *testing.T) {
+	mock := &mockRuntimeEngine{statusErr: errors.New("deployment not found")}
+	ctrl := NewController(mock)
+	rollbackCalled := false
+	ctrl.RollbackFunc = func(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) error {
+		rollbackCalled = true
+		return nil
+	}
+
+	var buf bytes.Buffer
+	status, err := ctrl.ExecuteCanary(context.Background(), &config.AppSpec{Name: "missing-app"}, RolloutConfig{
+		Strategy:     StrategyCanary,
+		CanarySteps:  []int{10, 100},
+		StepInterval: 1 * time.Millisecond,
+		AutoRollback: true,
+	}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "deployment not found") {
+		t.Fatalf("expected status error to propagate, got %v", err)
+	}
+	if status == nil || status.Phase != "Failed" {
+		t.Fatalf("expected Failed status, got %+v", status)
+	}
+	if rollbackCalled {
+		t.Fatalf("RollbackFunc must not be called when Status returns an error")
+	}
+}
+
+func TestExecuteCanaryRollbackFuncHook(t *testing.T) {
+	t.Run("invokes RollbackFunc on degraded workload and succeeds", func(t *testing.T) {
+		ctrl := NewController(&mockRuntimeEngine{state: "Degraded"})
+		var gotWorkload string
+		ctrl.RollbackFunc = func(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) error {
+			gotWorkload = spec.Name
+			return nil
+		}
+
+		var buf bytes.Buffer
+		status, err := ctrl.ExecuteCanary(context.Background(), &config.AppSpec{Name: "checkout"}, RolloutConfig{
+			Strategy:     StrategyCanary,
+			CanarySteps:  []int{10, 100},
+			StepInterval: 1 * time.Millisecond,
+			AutoRollback: true,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotWorkload != "checkout" {
+			t.Fatalf("expected RollbackFunc to receive checkout, got %q", gotWorkload)
+		}
+		if status.Phase != "RolledBack" || status.CurrentWeight != 0 {
+			t.Fatalf("expected RolledBack at 0%%, got %+v", status)
+		}
+	})
+
+	t.Run("invokes RollbackFunc on HealthCheck failure and propagates RollbackFunc error", func(t *testing.T) {
+		ctrl := NewController(&mockRuntimeEngine{state: "Running"})
+		ctrl.SetHealthCheck(func(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) error {
+			return errors.New("p99 latency SLO breached")
+		})
+		ctrl.RollbackFunc = func(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) error {
+			return errors.New("kubectl rollout undo failed")
+		}
+
+		var buf bytes.Buffer
+		status, err := ctrl.ExecuteCanary(context.Background(), &config.AppSpec{Name: "checkout"}, RolloutConfig{
+			Strategy:     StrategyCanary,
+			CanarySteps:  []int{10, 100},
+			StepInterval: 1 * time.Millisecond,
+			AutoRollback: true,
+		}, &buf)
+		if err == nil || !strings.Contains(err.Error(), "kubectl rollout undo failed") {
+			t.Fatalf("expected RollbackFunc error to propagate, got %v", err)
+		}
+		if status == nil || status.Phase != "Failed" {
+			t.Fatalf("expected Failed status when RollbackFunc fails, got %+v", status)
+		}
+	})
 }

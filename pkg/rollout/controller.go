@@ -44,8 +44,9 @@ type HealthCheckFunc func(ctx context.Context, spec *config.AppSpec, cfg Rollout
 
 // Controller manages progressive rollout steps and evaluation gates
 type Controller struct {
-	Engine      runtime.RuntimeEngine
-	HealthCheck HealthCheckFunc
+	Engine       runtime.RuntimeEngine
+	HealthCheck  HealthCheckFunc
+	RollbackFunc func(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) error
 }
 
 // NewController creates a progressive delivery controller
@@ -100,11 +101,30 @@ func (c *Controller) ExecuteCanary(ctx context.Context, spec *config.AppSpec, cf
 		case <-time.After(interval):
 		}
 
-		healthy, metricErr := c.evaluateHealthGate(ctx, spec, cfg)
+		healthy, statusErr, metricErr := c.evaluateHealthGate(ctx, spec, cfg)
+		if statusErr != nil {
+			_, _ = fmt.Fprintf(out, "!! Status query failed at %d%% traffic: %v\n", weight, statusErr)
+			return &RolloutStatus{
+				Phase:         "Failed",
+				CurrentWeight: weight,
+				MetricsHealth: "Degraded",
+				Message:       statusErr.Error(),
+			}, statusErr
+		}
 		if !healthy {
 			_, _ = fmt.Fprintf(out, "!! Health gate evaluation failed at %d%% traffic: %v\n", weight, metricErr)
 			if cfg.AutoRollback {
 				_, _ = fmt.Fprintf(out, "==> AUTO-ROLLBACK TRIGGERED: Reverting '%s' to previous stable revision!\n", spec.Name)
+				if c.RollbackFunc != nil {
+					if rbErr := c.RollbackFunc(ctx, spec, cfg); rbErr != nil {
+						return &RolloutStatus{
+							Phase:         "Failed",
+							CurrentWeight: weight,
+							MetricsHealth: "Degraded",
+							Message:       fmt.Sprintf("Rollback failed at %d%% weight (%v): %v", weight, metricErr, rbErr),
+						}, fmt.Errorf("auto-rollback failed after %v: %w", metricErr, rbErr)
+					}
+				}
 				return &RolloutStatus{
 					Phase:         "RolledBack",
 					CurrentWeight: 0,
@@ -132,22 +152,22 @@ func (c *Controller) ExecuteCanary(ctx context.Context, spec *config.AppSpec, cf
 	}, nil
 }
 
-func (c *Controller) evaluateHealthGate(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) (bool, error) {
+func (c *Controller) evaluateHealthGate(ctx context.Context, spec *config.AppSpec, cfg RolloutConfig) (healthy bool, statusErr error, gateErr error) {
 	// Query live status from underlying engine
 	status, err := c.Engine.Status(ctx, spec.Name)
 	if err != nil {
-		return false, fmt.Errorf("status query failed: %w", err)
+		return false, fmt.Errorf("status query failed: %w", err), nil
 	}
 
 	if status.State == "Degraded" || status.State == "Error" {
-		return false, fmt.Errorf("workload status is %s", status.State)
+		return false, nil, fmt.Errorf("workload status is %s", status.State)
 	}
 
 	if c.HealthCheck != nil {
 		if err := c.HealthCheck(ctx, spec, cfg); err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 
-	return true, nil
+	return true, nil, nil
 }

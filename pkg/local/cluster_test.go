@@ -262,6 +262,9 @@ func TestKindManagerLiveSafeExistsCheck(t *testing.T) {
 	if _, err := exec.LookPath("kind"); err != nil {
 		t.Skip("kind binary not installed; skipping live check")
 	}
+	if err := exec.Command("docker", "info").Run(); err != nil {
+		t.Skipf("docker daemon unavailable; skipping live kind check: %v", err)
+	}
 	km := NewKindManager()
 	exists, err := km.Exists(context.Background(), "skipper-nonexistent-unit-test-cluster-99999")
 	if err != nil {

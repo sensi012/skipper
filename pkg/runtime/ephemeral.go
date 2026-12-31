@@ -130,12 +130,19 @@ func (l *EphemeralSandboxLauncher) BuildCommand(ctx context.Context, opts Epheme
 				podCmd := l.command(ctx, "kubectl", "get", "pods",
 					"-l", fmt.Sprintf("app=%s", workload),
 					"-n", ns,
-					"-o", "jsonpath={.items[0].metadata.name}")
+					"-o", "json")
 				out, err := podCmd.CombinedOutput()
-				if err != nil || strings.TrimSpace(string(out)) == "" {
+				if err != nil {
 					return "", nil, "", fmt.Errorf("no pods found for workload %q in namespace %q: %s", workload, ns, strings.TrimSpace(string(out)))
 				}
-				targetPod = strings.TrimSpace(string(out))
+				selectedPod, selErr := selectPodFromKubectlOutput(string(out))
+				if selErr != nil || selectedPod == "" {
+					return "", nil, "", fmt.Errorf("no pods found for workload %q in namespace %q: %s", workload, ns, strings.TrimSpace(string(out)))
+				}
+				if err := validateSafeArg("target pod", selectedPod); err != nil {
+					return "", nil, "", err
+				}
+				targetPod = selectedPod
 			}
 		}
 

@@ -606,6 +606,23 @@ func executeMultiServiceBuild(cmd *cobra.Command, projectName, mode string, targ
 	return nil
 }
 
+func buildDeployController(engine runtime.RuntimeEngine, ledger *opmem.OperationalMemoryLedger) *rollout.Controller {
+	controller := rollout.NewController(engine)
+	if targetRuntime == "kubernetes" && runtimeAdapterFactory == nil {
+		ns := namespace
+		controller.RollbackFunc = func(rbCtx context.Context, rbSpec *config.AppSpec, _ rollout.RolloutConfig) error {
+			_, rbErr := rollout.NewRollbackManager(ledger).Execute(rbCtx, rollout.RollbackOptions{
+				WorkloadName: rbSpec.Name,
+				Namespace:    ns,
+				Revision:     "previous",
+				Reason:       "auto-rollback triggered by deploy health gate",
+			})
+			return rbErr
+		}
+	}
+	return controller
+}
+
 func newDeployCmd() *cobra.Command {
 	var strategy string
 	var autoRollback bool
@@ -685,7 +702,8 @@ func newDeployCmd() *cobra.Command {
 				return err
 			}
 
-			controller := rollout.NewController(engine)
+			ledger, ledgerErr := opmem.NewOperationalMemoryLedger("")
+			controller := buildDeployController(engine, ledger)
 			status, err := controller.ExecuteCanary(ctx, spec, rollout.RolloutConfig{
 				Strategy:      rollout.StrategyType(strategy),
 				CanarySteps:   []int{10, 25, 50, 100},
@@ -699,7 +717,7 @@ func newDeployCmd() *cobra.Command {
 			}
 
 			// Record deployment in operational memory ledger
-			if ledger, err := opmem.NewOperationalMemoryLedger(""); err == nil {
+			if ledgerErr == nil && ledger != nil {
 				_ = ledger.RecordChange(&opmem.ChangeRecord{
 					ID:        fmt.Sprintf("chg-%d", time.Now().Unix()),
 					Timestamp: time.Now(),
@@ -1037,14 +1055,72 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 
 	ctx := context.Background()
 	runner := newComposeRunner()
-	if noCache {
-		fmt.Fprintf(progressOut, "==> Rebuilding Compose services without cache from '%s' (project: %s)...\n", composeLabel, proj.Name)
-		if err := runner.Build(ctx, runtime.ComposeBuildOptions{
-			Files:    composeFiles,
-			Services: selected,
-			NoCache:  true,
-		}, progressOut, cmd.ErrOrStderr()); err != nil {
-			return err
+	effectiveBuildFlag := buildFlag
+	if buildFlag || noCache {
+		filterSet := make(map[string]bool, len(selected))
+		for _, s := range selected {
+			filterSet[s] = true
+		}
+
+		var buildTargets []build.ServiceBuildTarget
+		needsSynthBuild := false
+		for _, svc := range proj.Services {
+			if len(filterSet) > 0 && !filterSet[svc.Name] {
+				continue
+			}
+			if !svc.HasBuild || svc.Remote {
+				continue
+			}
+			if svc.Dockerfile == "" && !fileExists(filepath.Join(svc.Context, "Dockerfile")) {
+				needsSynthBuild = true
+			}
+			var specCopy config.AppSpec
+			if svc.Spec != nil {
+				specCopy = *svc.Spec
+			} else {
+				specCopy = config.AppSpec{
+					Version: "v1alpha1",
+					Name:    transpile.SanitizeName(svc.Name),
+					Image:   svc.Image,
+					Build: config.BuildConfig{
+						Context:    svc.Context,
+						Dockerfile: svc.Dockerfile,
+						Args:       svc.Args,
+						Target:     svc.Target,
+					},
+				}
+			}
+			if noCache {
+				specCopy.Build.NoCache = true
+			}
+			if strings.TrimSpace(specCopy.Image) == "" {
+				specCopy.Image = fmt.Sprintf("%s-%s:latest", proj.Name, transpile.SanitizeName(svc.Name))
+			}
+			buildTargets = append(buildTargets, build.ServiceBuildTarget{
+				Name: svc.Name,
+				Spec: &specCopy,
+			})
+		}
+
+		if needsSynthBuild && len(buildTargets) > 0 {
+			fmt.Fprintf(progressOut, "==> Building Compose services with Skipper builder for '%s'...\n", proj.Name)
+			builder := newCNBBuilder()
+			results := builder.BuildAll(ctx, buildTargets, progressOut)
+			for _, res := range results {
+				if res.Status == "failed" {
+					return fmt.Errorf("build failed for compose service %q: %s", res.Service, res.Error)
+				}
+			}
+			effectiveBuildFlag = false
+		} else if noCache {
+			fmt.Fprintf(progressOut, "==> Rebuilding Compose services without cache from '%s' (project: %s)...\n", composeLabel, proj.Name)
+			if err := runner.Build(ctx, runtime.ComposeBuildOptions{
+				Files:    composeFiles,
+				Services: selected,
+				NoCache:  true,
+			}, progressOut, cmd.ErrOrStderr()); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1053,7 +1129,7 @@ func runComposeUp(cmd *cobra.Command, composeFiles []string, autoDetected bool, 
 	if err := runner.Up(ctx, runtime.ComposeUpOptions{
 		Files:         composeFiles,
 		Services:      selected,
-		Build:         buildFlag && !noCache,
+		Build:         effectiveBuildFlag && !noCache,
 		ForceRecreate: effectiveRecreate,
 		NoCache:       noCache,
 		Detach:        true,
@@ -1633,6 +1709,11 @@ func newLogsCmd() *cobra.Command {
 			if len(args) > 0 {
 				workloadName = args[0]
 			}
+			if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" && !fileExists("skipper.yaml") && !fileExists("app.yaml") {
+				if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0, false); inferErr == nil {
+					workloadName = inferred.Name
+				}
+			}
 			if strings.TrimSpace(workloadName) == "" {
 				return fmt.Errorf("workload name required")
 			}
@@ -1738,6 +1819,11 @@ func newDiagnoseCmd() *cobra.Command {
 				}
 				if len(args) > 0 {
 					workloadName = args[0]
+				}
+				if strings.TrimSpace(workloadName) == "" && targetRuntime == "docker" && appConfigFile == "" && !fileExists("skipper.yaml") && !fileExists("app.yaml") {
+					if inferred, inferErr := inferZeroConfigSpec(context.Background(), ".", "", "", 0, false); inferErr == nil {
+						workloadName = inferred.Name
+					}
 				}
 				if strings.TrimSpace(workloadName) == "" {
 					return fmt.Errorf("workload name required")
@@ -2723,6 +2809,9 @@ func newSecretCmd() *cobra.Command {
 				return nil
 
 			case "push":
+				if strings.ToLower(strings.TrimSpace(syncProvider)) != "vault" {
+					return fmt.Errorf("--direction %s is only supported with --provider vault (use --external-secret / --direction manifest for %s)", dir, syncProvider)
+				}
 				store, err := secret.NewSecretStore("")
 				if err != nil {
 					return err
@@ -2753,6 +2842,9 @@ func newSecretCmd() *cobra.Command {
 				return nil
 
 			case "pull":
+				if strings.ToLower(strings.TrimSpace(syncProvider)) != "vault" {
+					return fmt.Errorf("--direction %s is only supported with --provider vault (use --external-secret / --direction manifest for %s)", dir, syncProvider)
+				}
 				client, err := secret.NewVaultSyncClient(syncVaultAddr, syncVaultToken)
 				if err != nil {
 					return err

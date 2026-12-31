@@ -405,18 +405,67 @@ func TestDockerStopCleansUpDependencies(t *testing.T) {
 		}
 	})
 
-	t.Run("returns error when stopping main container fails", func(t *testing.T) {
+	t.Run("returns error when neither main, dependency, nor network exists", func(t *testing.T) {
 		var calls [][]string
 		d := &DockerAdapter{
 			execCommand: makeFakeExec([]fakeStep{
+				// docker stop missing
 				{stderr: "no such container", exitCode: 1},
+				// docker ps -aq --filter label=skipper.parent=missing
+				{stdout: "", exitCode: 0},
+				// docker network rm skipper-missing-net
+				{stderr: "Error response from daemon: network skipper-missing-net not found", exitCode: 1},
 			}, &calls),
 		}
-		if err := d.Stop(context.Background(), "missing"); err == nil {
-			t.Fatalf("expected stop error")
+		err := d.Stop(context.Background(), "missing")
+		if err == nil || !strings.Contains(err.Error(), `workload "missing" not found`) {
+			t.Fatalf("expected workload not found error, got: %v", err)
 		}
-		if len(calls) != 1 {
-			t.Fatalf("expected stop to abort after first failure, got %d calls", len(calls))
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 docker calls (stop, ps, network rm), got %d: %v", len(calls), calls)
+		}
+		if strings.Join(calls[0], " ") != "docker stop missing" {
+			t.Fatalf("unexpected stop call: %v", calls[0])
+		}
+		if strings.Join(calls[1], " ") != "docker ps -aq --filter label=skipper.parent=missing" {
+			t.Fatalf("unexpected ps call: %v", calls[1])
+		}
+		if strings.Join(calls[2], " ") != "docker network rm skipper-missing-net" {
+			t.Fatalf("unexpected network rm call: %v", calls[2])
+		}
+	})
+
+	t.Run("cleans up dependency and network when main container is already missing", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				// docker stop orders
+				{stderr: "no such container", exitCode: 1},
+				// docker ps -aq --filter label=skipper.parent=orders
+				{stdout: "dep-1\n", exitCode: 0},
+				// docker rm -f dep-1
+				{exitCode: 0},
+				// docker network rm skipper-orders-net
+				{exitCode: 0},
+			}, &calls),
+		}
+		if err := d.Stop(context.Background(), "orders"); err != nil {
+			t.Fatalf("expected nil error when dependency and network were cleaned, got: %v", err)
+		}
+		if len(calls) != 4 {
+			t.Fatalf("expected 4 docker calls, got %d: %v", len(calls), calls)
+		}
+		if strings.Join(calls[0], " ") != "docker stop orders" {
+			t.Fatalf("unexpected stop call: %v", calls[0])
+		}
+		if strings.Join(calls[1], " ") != "docker ps -aq --filter label=skipper.parent=orders" {
+			t.Fatalf("unexpected ps call: %v", calls[1])
+		}
+		if strings.Join(calls[2], " ") != "docker rm -f dep-1" {
+			t.Fatalf("unexpected dep rm call: %v", calls[2])
+		}
+		if strings.Join(calls[3], " ") != "docker network rm skipper-orders-net" {
+			t.Fatalf("unexpected network rm call: %v", calls[3])
 		}
 	})
 }

@@ -54,3 +54,9 @@ skipper diagnose --compose docker-compose.yml
 - `skipper_rollback`: Preview (`dryRun: true` by default) or execute a Kubernetes `kubectl rollout undo` and record the mutation in operational memory.
 - `skipper_sbom`: Generate a CycloneDX 1.5 or SPDX 2.3 SBOM for a local project directory or OCI image.
 - `skipper_drift_check`: Detect configuration drift between desired and live Kubernetes manifests or against a live cluster context.
+
+## 6. Live Cluster & Build Lessons
+
+- **Numeric Non-Root UIDs for Kubernetes:** Ensure images deployed to Kubernetes with `runAsNonRoot: true` use numeric `USER` UIDs (Skipper's synthesized builds emit `65532:65532` / `10001:10001`) so the kubelet does not reject symbolic user names with `CreateContainerConfigError`.
+- **Kubernetes Pod-State Diagnostics:** `skipper diagnose -r kubernetes` inspects pod/container waiting and terminated states in addition to logs, catching `ImagePullBackOff` and `CreateContainerConfigError` even before containers produce log output.
+- **Dockerfile Synthesis in Compose Mode:** `skipper up --build` in Compose mode works seamlessly even for services without an on-disk `Dockerfile` by invoking Skipper's Dockerfile synthesizer.
