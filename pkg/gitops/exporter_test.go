@@ -98,6 +98,20 @@ func TestExportArgoCDWithOutputDir(t *testing.T) {
 			t.Errorf("expected %q in argocd/application.yaml:\n%s", snippet, argo)
 		}
 	}
+
+	overlayKust := fileMap["overlays/prod/kustomization.yaml"]
+	if strings.Contains(overlayKust, "commonLabels:") {
+		t.Errorf("expected non-deprecated 'labels:' instead of 'commonLabels:' in overlays/prod/kustomization.yaml:\n%s", overlayKust)
+	}
+	for _, snippet := range []string{
+		"labels:",
+		"environment: prod",
+		"includeSelectors: false",
+	} {
+		if !strings.Contains(overlayKust, snippet) {
+			t.Errorf("expected %q in overlays/prod/kustomization.yaml:\n%s", snippet, overlayKust)
+		}
+	}
 }
 
 func TestExportFluxCD(t *testing.T) {
