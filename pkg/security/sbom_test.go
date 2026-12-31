@@ -318,15 +318,14 @@ dependencies = [
 [build-system]
 requires = ["setuptools>=68"]
 `
-		comps, err := parsePyprojectToml(filepath.Join(dir, "pyproject.toml"))
-		if err == nil {
+		if _, err := parsePyprojectToml(filepath.Join(dir, "pyproject.toml")); err == nil {
 			t.Fatal("expected error for missing pyproject.toml")
 		}
 		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyproject), 0644); err != nil {
 			t.Fatal(err)
 		}
 
-		comps, err = parsePyprojectToml(filepath.Join(dir, "pyproject.toml"))
+		comps, err := parsePyprojectToml(filepath.Join(dir, "pyproject.toml"))
 		if err != nil {
 			t.Fatalf("parsePyprojectToml failed: %v", err)
 		}
