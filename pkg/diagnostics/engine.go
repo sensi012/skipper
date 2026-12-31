@@ -332,6 +332,59 @@ type dockerInspectEntry struct {
 	State dockerContainerState `json:"State"`
 }
 
+type k8sPodList struct {
+	Items []k8sPod `json:"items"`
+}
+
+type k8sPod struct {
+	Metadata k8sObjectMeta `json:"metadata"`
+	Status   k8sPodStatus  `json:"status"`
+}
+
+type k8sObjectMeta struct {
+	Name string `json:"name"`
+}
+
+type k8sPodStatus struct {
+	Phase                 string               `json:"phase"`
+	Reason                string               `json:"reason"`
+	Message               string               `json:"message"`
+	Conditions            []k8sPodCondition    `json:"conditions"`
+	InitContainerStatuses []k8sContainerStatus `json:"initContainerStatuses"`
+	ContainerStatuses     []k8sContainerStatus `json:"containerStatuses"`
+}
+
+type k8sPodCondition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+type k8sContainerStatus struct {
+	Name         string            `json:"name"`
+	Ready        bool              `json:"ready"`
+	RestartCount int               `json:"restartCount"`
+	State        k8sContainerState `json:"state"`
+	LastState    k8sContainerState `json:"lastState"`
+}
+
+type k8sContainerState struct {
+	Waiting    *k8sContainerWaiting    `json:"waiting"`
+	Terminated *k8sContainerTerminated `json:"terminated"`
+}
+
+type k8sContainerWaiting struct {
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+type k8sContainerTerminated struct {
+	ExitCode int    `json:"exitCode"`
+	Reason   string `json:"reason"`
+	Message  string `json:"message"`
+}
+
 func trimEvidenceText(s string, maxLen int) string {
 	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", " | "))
 	if maxLen > 0 && len(cleaned) > maxLen {
@@ -538,6 +591,276 @@ func evaluateDockerContainerState(workload string, state dockerContainerState, t
 	return findings
 }
 
+func appendOrMergeFinding(findings *[]DiagnosticFinding, seen map[string]int, f DiagnosticFinding) {
+	if idx, exists := seen[f.DetectorName]; exists {
+		existing := &(*findings)[idx]
+		evSet := make(map[string]struct{}, len(existing.Evidence))
+		for _, ev := range existing.Evidence {
+			evSet[ev] = struct{}{}
+		}
+		for _, ev := range f.Evidence {
+			if _, dup := evSet[ev]; !dup {
+				existing.Evidence = append(existing.Evidence, ev)
+				evSet[ev] = struct{}{}
+			}
+		}
+		return
+	}
+	seen[f.DetectorName] = len(*findings)
+	*findings = append(*findings, f)
+}
+
+func evaluateKubernetesPodList(ns, workload string, podList k8sPodList) []DiagnosticFinding {
+	var findings []DiagnosticFinding
+	seen := make(map[string]int)
+	now := time.Now()
+
+	for _, pod := range podList.Items {
+		podName := strings.TrimSpace(pod.Metadata.Name)
+		if podName == "" {
+			podName = workload
+		}
+		podRemediation := fmt.Sprintf("kubectl describe pod %s -n %s", podName, ns)
+		podHadFinding := false
+
+		// 1. Inspect Pod scheduling conditions
+		for _, cond := range pod.Status.Conditions {
+			if strings.EqualFold(strings.TrimSpace(cond.Type), "PodScheduled") && strings.EqualFold(strings.TrimSpace(cond.Status), "False") {
+				ev := fmt.Sprintf("Pod %s condition PodScheduled=False", podName)
+				if r := strings.TrimSpace(cond.Reason); r != "" {
+					ev += fmt.Sprintf(" (%s)", r)
+				}
+				if msg := trimEvidenceText(cond.Message, 240); msg != "" {
+					ev += ": " + msg
+				}
+				rootCause := "Pod cannot be scheduled onto any cluster node."
+				if msg := strings.ToLower(cond.Message); strings.Contains(msg, "insufficient") {
+					rootCause = "Pod cannot be scheduled due to cluster resource starvation (CPU/Memory requests exceed available node capacity)."
+				} else if strings.EqualFold(strings.TrimSpace(cond.Reason), "Unschedulable") {
+					rootCause = "Pod cannot be scheduled due to cluster capacity, node taints, or affinity constraints."
+				}
+				appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+					DetectorName:   "PendingPodDetector",
+					Severity:       SeverityCritical,
+					WorkloadName:   workload,
+					RootCause:      rootCause,
+					Evidence:       []string{ev},
+					SuggestedFix:   "Scale cluster node pool, inspect node taints/affinities, or lower requested resource allocations in skipper.yaml",
+					RemediationCmd: "skipper rightsize",
+					Confidence:     1.0,
+					Timestamp:      now,
+				})
+				podHadFinding = true
+			}
+		}
+
+		// 2. Inspect init and app container statuses
+		allContainers := make([]k8sContainerStatus, 0, len(pod.Status.InitContainerStatuses)+len(pod.Status.ContainerStatuses))
+		allContainers = append(allContainers, pod.Status.InitContainerStatuses...)
+		allContainers = append(allContainers, pod.Status.ContainerStatuses...)
+
+		for _, cs := range allContainers {
+			containerName := strings.TrimSpace(cs.Name)
+			if containerName == "" {
+				containerName = workload
+			}
+
+			// 2a. Terminated state (current or last termination when not currently ready)
+			checkTerminated := func(term *k8sContainerTerminated, label string) {
+				if term == nil {
+					return
+				}
+				reason := strings.TrimSpace(term.Reason)
+				if strings.EqualFold(reason, "OOMKilled") || term.ExitCode == 137 {
+					ev := []string{
+						fmt.Sprintf("Pod %s container %s %s: reason=%s, exitCode=%d", podName, containerName, label, reason, term.ExitCode),
+					}
+					if msg := trimEvidenceText(term.Message, 240); msg != "" {
+						ev = append(ev, "Termination message: "+msg)
+					}
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "OOMKilledDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      "Container terminated by Linux Kernel OOM (Out Of Memory) Killer. Memory limit breached.",
+						Evidence:       ev,
+						SuggestedFix:   "Increase memory limits in skipper.yaml: 'runtime.resources.memory.limit: 1Gi'",
+						RemediationCmd: "skipper rightsize",
+						Confidence:     1.0,
+						Timestamp:      now,
+					})
+					podHadFinding = true
+				} else if term.ExitCode != 0 && (label == "terminated" || cs.State.Waiting == nil) {
+					ev := []string{
+						fmt.Sprintf("Pod %s container %s %s: reason=%s, exitCode=%d", podName, containerName, label, reason, term.ExitCode),
+					}
+					if msg := trimEvidenceText(term.Message, 240); msg != "" {
+						ev = append(ev, "Termination message: "+msg)
+					}
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "CrashLoopDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      fmt.Sprintf("Container %s exited abnormally with exit code %d (%s).", containerName, term.ExitCode, reason),
+						Evidence:       ev,
+						SuggestedFix:   "Inspect container logs, startup entrypoint, and environment configuration",
+						RemediationCmd: fmt.Sprintf("skipper logs %s", workload),
+						Confidence:     0.95,
+						Timestamp:      now,
+					})
+					podHadFinding = true
+				}
+			}
+
+			checkTerminated(cs.State.Terminated, "terminated")
+			if !cs.Ready || cs.State.Waiting != nil || cs.State.Terminated != nil {
+				checkTerminated(cs.LastState.Terminated, "lastTerminated")
+			}
+
+			// 2b. Waiting state
+			if cs.State.Waiting != nil {
+				reason := strings.TrimSpace(cs.State.Waiting.Reason)
+				msg := trimEvidenceText(cs.State.Waiting.Message, 240)
+				switch reason {
+				case "CreateContainerConfigError", "CreateContainerError":
+					ev := []string{
+						fmt.Sprintf("Pod %s container %s waiting: %s", podName, containerName, reason),
+					}
+					if msg != "" {
+						ev = append(ev, msg)
+					}
+					rootCause := fmt.Sprintf("Kubernetes failed to configure container %s (%s): referenced ConfigMap, Secret, or environment variable may be missing.", containerName, reason)
+					if reason == "CreateContainerError" {
+						rootCause = fmt.Sprintf("Kubernetes kubelet failed to create container %s (%s).", containerName, reason)
+					}
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "CreateContainerConfigDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      rootCause,
+						Evidence:       ev,
+						SuggestedFix:   fmt.Sprintf("Verify referenced ConfigMaps, Secrets, and volume mounts exist in namespace %q and match skipper.yaml", ns),
+						RemediationCmd: podRemediation,
+						Confidence:     1.0,
+						Timestamp:      now,
+					})
+					podHadFinding = true
+
+				case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "RegistryUnavailable":
+					ev := []string{
+						fmt.Sprintf("Pod %s container %s waiting: %s", podName, containerName, reason),
+					}
+					if msg != "" {
+						ev = append(ev, msg)
+					}
+					rootCause := fmt.Sprintf("Container image pull failed (%s): registry unreachable, pull credentials missing, or image tag does not exist.", reason)
+					if reason == "InvalidImageName" {
+						rootCause = fmt.Sprintf("Container image reference is invalid (%s).", reason)
+					}
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "ImagePullDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      rootCause,
+						Evidence:       ev,
+						SuggestedFix:   "Run 'skipper build' to build/push the image or verify the image repository, tag, and imagePullSecrets",
+						RemediationCmd: "skipper build",
+						Confidence:     1.0,
+						Timestamp:      now,
+					})
+					podHadFinding = true
+
+				case "CrashLoopBackOff", "RunContainerError":
+					ev := []string{
+						fmt.Sprintf("Pod %s container %s waiting: %s (restarts: %d)", podName, containerName, reason, cs.RestartCount),
+					}
+					if msg != "" {
+						ev = append(ev, msg)
+					}
+					if cs.LastState.Terminated != nil {
+						ev = append(ev, fmt.Sprintf("Last termination: reason=%s, exitCode=%d", cs.LastState.Terminated.Reason, cs.LastState.Terminated.ExitCode))
+					}
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "CrashLoopDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      fmt.Sprintf("Container %s is in %s (restarts: %d).", containerName, reason, cs.RestartCount),
+						Evidence:       ev,
+						SuggestedFix:   "Inspect application startup logs, environment variables, and entrypoint command",
+						RemediationCmd: fmt.Sprintf("skipper logs %s", workload),
+						Confidence:     0.95,
+						Timestamp:      now,
+					})
+					podHadFinding = true
+				}
+			}
+		}
+
+		// 3. Fallback for Pending or Failed pods without explicit condition/container status
+		if !podHadFinding {
+			phase := strings.TrimSpace(pod.Status.Phase)
+			reason := strings.TrimSpace(pod.Status.Reason)
+			msg := trimEvidenceText(pod.Status.Message, 240)
+			if strings.EqualFold(phase, "Pending") && (reason != "" || msg != "") {
+				ev := fmt.Sprintf("Pod %s phase=Pending", podName)
+				if reason != "" {
+					ev += fmt.Sprintf(" (%s)", reason)
+				}
+				if msg != "" {
+					ev += ": " + msg
+				}
+				appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+					DetectorName:   "PendingPodDetector",
+					Severity:       SeverityCritical,
+					WorkloadName:   workload,
+					RootCause:      "Pod is stuck in Pending state and cannot be scheduled or initialized.",
+					Evidence:       []string{ev},
+					SuggestedFix:   "Inspect pod events and cluster capacity or lower requested resource allocations in skipper.yaml",
+					RemediationCmd: podRemediation,
+					Confidence:     0.95,
+					Timestamp:      now,
+				})
+			} else if strings.EqualFold(phase, "Failed") {
+				ev := fmt.Sprintf("Pod %s phase=Failed", podName)
+				if reason != "" {
+					ev += fmt.Sprintf(" (%s)", reason)
+				}
+				if msg != "" {
+					ev += ": " + msg
+				}
+				lowerMsg := strings.ToLower(msg)
+				if strings.Contains(lowerMsg, "memory") || strings.Contains(lowerMsg, "oom") {
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "OOMKilledDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      "Pod failed due to memory exhaustion or eviction.",
+						Evidence:       []string{ev},
+						SuggestedFix:   "Increase memory limits in skipper.yaml: 'runtime.resources.memory.limit: 1Gi'",
+						RemediationCmd: "skipper rightsize",
+						Confidence:     0.95,
+						Timestamp:      now,
+					})
+				} else {
+					appendOrMergeFinding(&findings, seen, DiagnosticFinding{
+						DetectorName:   "CrashLoopDetector",
+						Severity:       SeverityCritical,
+						WorkloadName:   workload,
+						RootCause:      "Pod entered Failed phase.",
+						Evidence:       []string{ev},
+						SuggestedFix:   "Inspect pod events and container logs to identify the failure reason",
+						RemediationCmd: podRemediation,
+						Confidence:     0.90,
+						Timestamp:      now,
+					})
+				}
+			}
+		}
+	}
+
+	return findings
+}
+
 // RunDiagnostics executes the full deterministic + contextual analysis
 func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload string) ([]DiagnosticFinding, error) {
 	if err := validateDiagArg("workload name", workload); err != nil {
@@ -604,17 +927,35 @@ func (e *ContextGroundedEngine) RunDiagnostics(ctx context.Context, ns, workload
 			e.recordFindingEvent(workload, f)
 		}
 	} else {
-		// Kubernetes runtime: fail fast if deployment does not exist or cluster is unreachable
-		cmd := e.command(ctx, "kubectl", "logs", fmt.Sprintf("deployment/%s", workload), "-n", ns, "--tail=100")
-		out, err := cmd.CombinedOutput()
+		// Kubernetes runtime:
+		// a) Verify deployment exists and cluster is reachable
+		depCmd := e.command(ctx, "kubectl", "get", "deployment", workload, "-n", ns, "-o", "name")
+		depOut, err := depCmd.CombinedOutput()
 		if err != nil {
-			detail := strings.TrimSpace(string(out))
+			detail := strings.TrimSpace(string(depOut))
 			if detail != "" {
 				return nil, fmt.Errorf("kubernetes workload %q in namespace %q not found or unreachable: %w (%s)", workload, ns, err, detail)
 			}
 			return nil, fmt.Errorf("kubernetes workload %q in namespace %q not found or unreachable: %w", workload, ns, err)
 		}
-		tailLogs = string(out)
+
+		// b) Inspect pod phases, conditions, and container statuses
+		podsCmd := e.command(ctx, "kubectl", "get", "pods", "-l", fmt.Sprintf("app=%s", workload), "-n", ns, "-o", "json")
+		if podsOut, err := podsCmd.CombinedOutput(); err == nil {
+			var podList k8sPodList
+			if jsonErr := json.Unmarshal(podsOut, &podList); jsonErr == nil {
+				stateFindings = evaluateKubernetesPodList(ns, workload, podList)
+				for _, f := range stateFindings {
+					e.recordFindingEvent(workload, f)
+				}
+			}
+		}
+
+		// c) Best-effort container log collection (pods waiting to start may not have logs yet)
+		logCmd := e.command(ctx, "kubectl", "logs", fmt.Sprintf("deployment/%s", workload), "-n", ns, "--tail=100")
+		if logOut, err := logCmd.CombinedOutput(); err == nil {
+			tailLogs = string(logOut)
+		}
 	}
 
 	// 3. Evaluate deterministic log matrix and merge without duplicating state detectors

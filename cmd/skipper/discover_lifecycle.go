@@ -18,6 +18,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var discoverExecCommand = exec.CommandContext
+
 func cleanStringSlice(in []string) []string {
 	var out []string
 	for _, s := range in {
@@ -362,19 +364,30 @@ func runDiscoverUp(cmd *cobra.Command, servicesFilter []string, buildFlag, noCac
 		return err
 	}
 
+	networkCreated := false
 	if networkName != "" {
-		_ = exec.CommandContext(ctx, "docker", "network", "create", networkName).Run()
+		if netErr := discoverExecCommand(ctx, "docker", "network", "create", networkName).Run(); netErr == nil {
+			networkCreated = true
+		}
 	}
 
+	startedContainers := make([]string, 0, len(targets))
 	statuses := make([]*runtime.WorkloadStatus, 0, len(targets))
 	for _, t := range targets {
 		fmt.Fprintf(progressOut, "==> Starting discovered service '%s' (%s)...\n", t.ServiceName, t.Spec.Name)
 		st, err := engine.Deploy(ctx, t.Spec)
 		if err != nil {
+			for i := len(startedContainers) - 1; i >= 0; i-- {
+				_ = engine.Stop(ctx, startedContainers[i])
+			}
+			if networkCreated && networkName != "" {
+				_ = discoverExecCommand(ctx, "docker", "network", "rm", networkName).Run()
+			}
 			return fmt.Errorf("failed to start discovered service %q: %w", t.ServiceName, err)
 		}
+		startedContainers = append(startedContainers, t.Spec.Name)
 		if networkName != "" {
-			_ = exec.CommandContext(ctx, "docker", "network", "connect", networkName, t.Spec.Name).Run()
+			_ = discoverExecCommand(ctx, "docker", "network", "connect", networkName, t.Spec.Name).Run()
 		}
 		statuses = append(statuses, st)
 	}
@@ -493,7 +506,7 @@ func runDiscoverDown(cmd *cobra.Command, servicesFilter []string, dryRun bool) e
 		}
 	}
 	if networkName != "" {
-		_ = exec.CommandContext(ctx, "docker", "network", "rm", networkName).Run()
+		_ = discoverExecCommand(ctx, "docker", "network", "rm", networkName).Run()
 	}
 
 	if outputFormat == "json" {

@@ -152,20 +152,8 @@ func (g *GovernanceEngine) AnalyzeRightsizingWithOptions(ctx context.Context, sp
 		}
 	}
 
-	// 3. Baseline calculation against industry 65%-82% over-provisioning benchmark
-	return &WorkloadRightsizing{
-		WorkloadName:    spec.Name,
-		Namespace:       ns,
-		RequestedCPU:    reqCPU,
-		ActualP95CPU:    "45m",
-		RecommendedCPU:  "200m",
-		RequestedMemory: reqMem,
-		ActualP95Memory: "88Mi",
-		RecommendedMem:  "256Mi",
-		MonthlySavings:  48.50, // Estimated USD savings per replica / month
-		Overprovisioned: true,
-		DataSource:      DataSourceBaseline,
-	}, nil
+	// 3. Baseline calculation derived from baseline P95 actuals (45m CPU, 88Mi memory)
+	return buildRightsizingFromActuals(spec.Name, ns, reqCPU, reqMem, 45.0, 88.0, DataSourceBaseline), nil
 }
 
 func buildRightsizingFromActuals(workload, ns, reqCPU, reqMem string, actualCPUMilli, actualMemMiB float64, source string) *WorkloadRightsizing {

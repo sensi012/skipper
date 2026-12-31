@@ -394,3 +394,212 @@ func TestDiagnostics_AppCrashAndConnectionRefused127(t *testing.T) {
 		}
 	})
 }
+
+func TestContextGroundedEngine_KubernetesRuntime(t *testing.T) {
+	ctx := context.Background()
+
+	k8sExec := func(depOut string, depExit int, podsOut string, podsExit int, logsOut string, logsExit int) func(context.Context, string, ...string) *exec.Cmd {
+		return func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if len(args) >= 2 && args[0] == "get" && args[1] == "deployment" {
+				return fakeDiagExec(depOut, depExit)(ctx, name, args...)
+			}
+			if len(args) >= 2 && args[0] == "get" && args[1] == "pods" {
+				return fakeDiagExec(podsOut, podsExit)(ctx, name, args...)
+			}
+			if len(args) >= 1 && args[0] == "logs" {
+				return fakeDiagExec(logsOut, logsExit)(ctx, name, args...)
+			}
+			return fakeDiagExec("", 1)(ctx, name, args...)
+		}
+	}
+
+	t.Run("missing deployment or unreachable cluster fails honestly", func(t *testing.T) {
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "kubernetes"
+		eng.SetExecCommand(k8sExec(
+			"Error from server (NotFound): deployments.apps \"ghost-svc\" not found\n", 1,
+			"", 1,
+			"", 1,
+		))
+
+		_, err := eng.RunDiagnostics(ctx, "prod", "ghost-svc")
+		if err == nil {
+			t.Fatal("expected error for missing deployment, got nil")
+		}
+		if !strings.Contains(err.Error(), "not found or unreachable") {
+			t.Errorf("expected 'not found or unreachable' error, got: %v", err)
+		}
+	})
+
+	t.Run("CreateContainerConfigError succeeds when kubectl logs fails and records ledger event", func(t *testing.T) {
+		ledger, err := opmem.NewOperationalMemoryLedger(t.TempDir())
+		if err != nil {
+			t.Fatalf("failed to create ledger: %v", err)
+		}
+		podsJSON := `{
+			"items": [{
+				"metadata": {"name": "web-7f8b-abc"},
+				"status": {
+					"phase": "Pending",
+					"conditions": [{"type": "PodScheduled", "status": "True"}],
+					"containerStatuses": [{
+						"name": "web",
+						"ready": false,
+						"state": {
+							"waiting": {
+								"reason": "CreateContainerConfigError",
+								"message": "secret \"db-creds\" not found"
+							}
+						}
+					}]
+				}
+			}]
+		}`
+		eng := NewContextGroundedEngine(ledger)
+		eng.Runtime = "kubernetes"
+		eng.SetExecCommand(k8sExec(
+			"deployment.apps/web\n", 0,
+			podsJSON, 0,
+			"Error from server (BadRequest): container \"web\" in pod \"web-7f8b-abc\" is waiting to start: CreateContainerConfigError\n", 1,
+		))
+
+		findings, err := eng.RunDiagnostics(ctx, "staging", "web")
+		if err != nil {
+			t.Fatalf("expected diagnostics to succeed on CreateContainerConfigError without logs, got: %v", err)
+		}
+		if len(findings) != 1 || findings[0].DetectorName != "CreateContainerConfigDetector" {
+			t.Fatalf("expected CreateContainerConfigDetector finding, got %+v", findings)
+		}
+		f := findings[0]
+		if f.Severity != SeverityCritical || f.RemediationCmd == "" || f.SuggestedFix == "" {
+			t.Errorf("incomplete finding fields: %+v", f)
+		}
+		if !strings.Contains(strings.Join(f.Evidence, "\n"), "db-creds") {
+			t.Errorf("expected secret name in evidence, got: %v", f.Evidence)
+		}
+		events, err := ledger.QueryTimeline("web", time.Hour)
+		if err != nil || len(events) == 0 {
+			t.Fatalf("expected recorded ledger event for CreateContainerConfigDetector, got len=%d err=%v", len(events), err)
+		}
+	})
+
+	t.Run("ImagePullBackOff returns ImagePullDetector when logs unavailable", func(t *testing.T) {
+		podsJSON := `{
+			"items": [{
+				"metadata": {"name": "api-123"},
+				"status": {
+					"phase": "Pending",
+					"containerStatuses": [{
+						"name": "api",
+						"ready": false,
+						"state": {
+							"waiting": {
+								"reason": "ImagePullBackOff",
+								"message": "Back-off pulling image \"ghcr.io/acme/api:missing\""
+							}
+						}
+					}]
+				}
+			}]
+		}`
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "kubernetes"
+		eng.SetExecCommand(k8sExec(
+			"deployment.apps/api\n", 0,
+			podsJSON, 0,
+			"container \"api\" is waiting to start: trying and failing to pull image\n", 1,
+		))
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "api")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].DetectorName != "ImagePullDetector" {
+			t.Fatalf("expected ImagePullDetector finding, got %+v", findings)
+		}
+		if !strings.Contains(strings.Join(findings[0].Evidence, "\n"), "ImagePullBackOff") {
+			t.Errorf("expected ImagePullBackOff in evidence, got %v", findings[0].Evidence)
+		}
+	})
+
+	t.Run("OOMKilled pod status deduplicates against logs", func(t *testing.T) {
+		podsJSON := `{
+			"items": [{
+				"metadata": {"name": "worker-999"},
+				"status": {
+					"phase": "Running",
+					"containerStatuses": [{
+						"name": "worker",
+						"ready": false,
+						"restartCount": 3,
+						"state": {
+							"waiting": {
+								"reason": "CrashLoopBackOff",
+								"message": "back-off 40s restarting failed container"
+							}
+						},
+						"lastState": {
+							"terminated": {
+								"exitCode": 137,
+								"reason": "OOMKilled"
+							}
+						}
+					}]
+				}
+			}]
+		}`
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "kubernetes"
+		eng.SetExecCommand(k8sExec(
+			"deployment.apps/worker\n", 0,
+			podsJSON, 0,
+			"killed with exit code 137\n", 0,
+		))
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "worker")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		oomCount := 0
+		for _, f := range findings {
+			if f.DetectorName == "OOMKilledDetector" {
+				oomCount++
+			}
+		}
+		if oomCount != 1 {
+			t.Fatalf("expected exactly 1 OOMKilledDetector finding (no duplicate from logs), got %d: %+v", oomCount, findings)
+		}
+	})
+
+	t.Run("Pending pod with PodScheduled=False returns PendingPodDetector", func(t *testing.T) {
+		podsJSON := `{
+			"items": [{
+				"metadata": {"name": "batch-001"},
+				"status": {
+					"phase": "Pending",
+					"conditions": [{
+						"type": "PodScheduled",
+						"status": "False",
+						"reason": "Unschedulable",
+						"message": "0/3 nodes are available: 3 Insufficient cpu."
+					}]
+				}
+			}]
+		}`
+		eng := NewContextGroundedEngine(nil)
+		eng.Runtime = "kubernetes"
+		eng.SetExecCommand(k8sExec(
+			"deployment.apps/batch\n", 0,
+			podsJSON, 0,
+			"", 1,
+		))
+
+		findings, err := eng.RunDiagnostics(ctx, "default", "batch")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].DetectorName != "PendingPodDetector" {
+			t.Fatalf("expected PendingPodDetector finding, got %+v", findings)
+		}
+	})
+}

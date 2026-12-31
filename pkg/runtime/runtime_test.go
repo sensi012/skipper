@@ -605,6 +605,9 @@ func TestKubernetesAdapterLifecycle(t *testing.T) {
 		if strings.Join(calls[1], " ") != wantDebug {
 			t.Fatalf("expected %q, got %q", wantDebug, strings.Join(calls[1], " "))
 		}
+		if strings.Join(calls[0], " ") != "kubectl get pods -l app=web -n prod -o json" {
+			t.Fatalf("expected -o json pod query, got %v", calls[0])
+		}
 
 		// Explicit pod, custom image, target container, custom command, non-zero exit
 		calls = nil
@@ -774,4 +777,245 @@ func TestBuildDockerPlansAndK8sUnitNormalization(t *testing.T) {
 			t.Errorf("expected %q in generated K8s manifest:\n%s", want, yamlOut)
 		}
 	}
+}
+
+func TestDockerDeployFailureCleanup(t *testing.T) {
+	t.Run("cleans up created main container, deps, and network when docker run fails", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 0}, // docker network create skipper-api-net
+				{exitCode: 0}, // docker rm -f api-db
+				{exitCode: 0}, // docker run api-db
+				{exitCode: 0}, // docker rm -f api
+				{exitCode: 125, stderr: "Bind for 0.0.0.0:8080 failed: port is already allocated"}, // docker run api
+				{exitCode: 0}, // cleanup: docker rm -f api
+				{exitCode: 0}, // cleanup: docker rm -f api-db
+				{exitCode: 0}, // cleanup: docker network rm skipper-api-net
+			}, &calls),
+		}
+
+		spec := &config.AppSpec{
+			Name:  "api",
+			Image: "api:v1",
+			Dependencies: config.DependenciesConfig{
+				Services: []config.ServiceDependency{{Name: "db", Type: "postgres"}},
+			},
+		}
+		_, err := d.Deploy(context.Background(), spec)
+		if err == nil || !strings.Contains(err.Error(), "docker run failed") {
+			t.Fatalf("expected docker run failure, got %v", err)
+		}
+
+		gotCmds := make([]string, len(calls))
+		for i, c := range calls {
+			gotCmds[i] = strings.Join(c, " ")
+		}
+		wantTail := []string{
+			"docker rm -f api",
+			"docker rm -f api-db",
+			"docker network rm skipper-api-net",
+		}
+		if len(gotCmds) < 8 || !reflect.DeepEqual(gotCmds[len(gotCmds)-3:], wantTail) {
+			t.Fatalf("expected cleanup commands %v at end of %v", wantTail, gotCmds)
+		}
+	})
+
+	t.Run("cleans up earlier deps and network when a dependency fails to start", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 0}, // docker network create skipper-api-net
+				{exitCode: 0}, // docker rm -f api-db
+				{exitCode: 0}, // docker run api-db
+				{exitCode: 0}, // docker rm -f api-cache
+				{exitCode: 125, stderr: "failed to start cache"}, // docker run api-cache
+				{exitCode: 0}, // cleanup: docker rm -f api-cache
+				{exitCode: 0}, // cleanup: docker rm -f api-db
+				{exitCode: 0}, // cleanup: docker network rm skipper-api-net
+			}, &calls),
+		}
+
+		spec := &config.AppSpec{
+			Name:  "api",
+			Image: "api:v1",
+			Dependencies: config.DependenciesConfig{
+				Services: []config.ServiceDependency{
+					{Name: "db", Type: "postgres"},
+					{Name: "cache", Type: "redis"},
+				},
+			},
+		}
+		_, err := d.Deploy(context.Background(), spec)
+		if err == nil || !strings.Contains(err.Error(), "failed to start dependency cache") {
+			t.Fatalf("expected dependency start failure, got %v", err)
+		}
+
+		gotCmds := make([]string, len(calls))
+		for i, c := range calls {
+			gotCmds[i] = strings.Join(c, " ")
+		}
+		wantTail := []string{
+			"docker rm -f api-cache",
+			"docker rm -f api-db",
+			"docker network rm skipper-api-net",
+		}
+		if len(gotCmds) < 8 || !reflect.DeepEqual(gotCmds[len(gotCmds)-3:], wantTail) {
+			t.Fatalf("expected cleanup commands %v at end of %v", wantTail, gotCmds)
+		}
+	})
+}
+
+func TestDockerStopCleanupAndErrorHonesty(t *testing.T) {
+	t.Run("cleans up orphaned deps and network when main container is missing", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 1, stderr: "Error response from daemon: No such container: api"}, // docker stop api
+				{exitCode: 0, stdout: "dep123\ndep456\n"},                                   // docker ps -aq
+				{exitCode: 0}, // docker rm -f dep123 dep456
+				{exitCode: 0}, // docker network rm skipper-api-net
+			}, &calls),
+		}
+		if err := d.Stop(context.Background(), "api"); err != nil {
+			t.Fatalf("expected nil error when deps/network were cleaned, got %v", err)
+		}
+		if len(calls) != 4 {
+			t.Fatalf("expected 4 calls, got %d: %v", len(calls), calls)
+		}
+		if strings.Join(calls[2], " ") != "docker rm -f dep123 dep456" {
+			t.Fatalf("expected dep removal, got %v", calls[2])
+		}
+		if strings.Join(calls[3], " ") != "docker network rm skipper-api-net" {
+			t.Fatalf("expected network removal, got %v", calls[3])
+		}
+	})
+
+	t.Run("succeeds when only network existed", func(t *testing.T) {
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 1, stderr: "Error response from daemon: No such container: api"},
+				{exitCode: 0, stdout: ""},
+				{exitCode: 0}, // network rm succeeded
+			}, nil),
+		}
+		if err := d.Stop(context.Background(), "api"); err != nil {
+			t.Fatalf("expected nil error when network existed, got %v", err)
+		}
+	})
+
+	t.Run("returns not found when neither container, deps, nor network existed", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 1, stderr: "Error response from daemon: No such container: ghost"},
+				{exitCode: 0, stdout: ""},
+				{exitCode: 1, stderr: "Error response from daemon: network skipper-ghost-net not found"},
+			}, &calls),
+		}
+		err := d.Stop(context.Background(), "ghost")
+		if err == nil || !strings.Contains(err.Error(), `workload "ghost" not found`) {
+			t.Fatalf("expected workload not found error, got %v", err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected stop, ps, network rm calls, got %v", calls)
+		}
+	})
+
+	t.Run("returns error when daemon unreachable or stop fails for non-missing reason", func(t *testing.T) {
+		var calls [][]string
+		d := &DockerAdapter{
+			execCommand: makeFakeExec([]fakeStep{
+				{exitCode: 1, stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"},
+				{exitCode: 1, stderr: "Cannot connect to the Docker daemon"},
+				{exitCode: 1, stderr: "Cannot connect to the Docker daemon"},
+			}, &calls),
+		}
+		err := d.Stop(context.Background(), "api")
+		if err == nil || !strings.Contains(err.Error(), "failed to stop container api") {
+			t.Fatalf("expected stop error on daemon unreachable, got %v", err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected cleanup attempts even when stop failed, got %v", calls)
+		}
+	})
+}
+
+func TestKubernetesDebugPodSelection(t *testing.T) {
+	t.Run("prefers healthy Running pod over Terminating and Failed pods", func(t *testing.T) {
+		podsJSON := `{"items":[
+			{"metadata":{"name":"web-terminating","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}},
+			{"metadata":{"name":"web-failed"},"status":{"phase":"Failed"}},
+			{"metadata":{"name":"web-healthy"},"status":{"phase":"Running"}}
+		]}`
+		var calls [][]string
+		k := &KubernetesAdapter{
+			Namespace: "prod",
+			execCommand: makeFakeExec([]fakeStep{
+				{stdout: podsJSON, exitCode: 0},
+				{stdout: "ok", exitCode: 0},
+			}, &calls),
+		}
+		var out, errBuf bytes.Buffer
+		code, err := k.Debug(context.Background(), DebugOptions{WorkloadName: "web"}, nil, &out, &errBuf)
+		if err != nil || code != 0 {
+			t.Fatalf("expected 0/nil, got %d/%v", code, err)
+		}
+		wantDebug := "kubectl debug -it web-healthy -n prod --image=nicolaka/netshoot:latest -- /bin/sh"
+		if strings.Join(calls[1], " ") != wantDebug {
+			t.Fatalf("expected %q, got %q", wantDebug, strings.Join(calls[1], " "))
+		}
+	})
+
+	t.Run("falls back to non-terminating pod when no Running pod exists", func(t *testing.T) {
+		podsJSON := `{"items":[
+			{"metadata":{"name":"web-terminating","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}},
+			{"metadata":{"name":"web-pending"},"status":{"phase":"Pending"}}
+		]}`
+		var calls [][]string
+		k := &KubernetesAdapter{
+			Namespace: "prod",
+			execCommand: makeFakeExec([]fakeStep{
+				{stdout: podsJSON, exitCode: 0},
+				{stdout: "ok", exitCode: 0},
+			}, &calls),
+		}
+		var out, errBuf bytes.Buffer
+		code, err := k.Debug(context.Background(), DebugOptions{WorkloadName: "web"}, nil, &out, &errBuf)
+		if err != nil || code != 0 {
+			t.Fatalf("expected 0/nil, got %d/%v", code, err)
+		}
+		if !strings.Contains(strings.Join(calls[1], " "), "web-pending") {
+			t.Fatalf("expected fallback to web-pending, got %v", calls[1])
+		}
+	})
+
+	t.Run("falls back to first pod when all pods are terminating and errors on empty items", func(t *testing.T) {
+		podsJSON := `{"items":[
+			{"metadata":{"name":"web-term-1","deletionTimestamp":"2026-12-31T10:00:00Z"},"status":{"phase":"Running"}}
+		]}`
+		var calls [][]string
+		k := &KubernetesAdapter{
+			Namespace: "prod",
+			execCommand: makeFakeExec([]fakeStep{
+				{stdout: podsJSON, exitCode: 0},
+				{stdout: "ok", exitCode: 0},
+			}, &calls),
+		}
+		var out, errBuf bytes.Buffer
+		if code, err := k.Debug(context.Background(), DebugOptions{WorkloadName: "web"}, nil, &out, &errBuf); err != nil || code != 0 {
+			t.Fatalf("expected 0/nil, got %d/%v", code, err)
+		}
+		if !strings.Contains(strings.Join(calls[1], " "), "web-term-1") {
+			t.Fatalf("expected fallback to web-term-1, got %v", calls[1])
+		}
+
+		kEmpty := &KubernetesAdapter{
+			Namespace:   "prod",
+			execCommand: makeFakeExec([]fakeStep{{stdout: `{"items":[]}`, exitCode: 0}}, nil),
+		}
+		if code, err := kEmpty.Debug(context.Background(), DebugOptions{WorkloadName: "web"}, nil, &out, &errBuf); err == nil || code != 1 {
+			t.Fatalf("expected error and code 1 for empty items, got %d/%v", code, err)
+		}
+	})
 }

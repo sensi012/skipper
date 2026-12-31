@@ -745,7 +745,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/server ./cmd/app || CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/server .
 
 FROM gcr.io/distroless/static-debian12:nonroot
-USER nonroot:nonroot
+USER 65532:65532
 WORKDIR /app
 COPY --from=builder /app/server /app/server
 ENTRYPOINT ["/app/server"]
@@ -778,7 +778,7 @@ RUN npm run build
 RUN npm prune --omit=dev || true
 
 FROM gcr.io/distroless/nodejs20-debian12:nonroot
-USER nonroot:nonroot
+USER 65532:65532
 WORKDIR /app
 COPY --from=builder /app /app
 ENTRYPOINT ["/nodejs/bin/node", %q]
@@ -791,7 +791,7 @@ RUN npm ci --only=production || npm install --production
 COPY . .
 
 FROM gcr.io/distroless/nodejs20-debian12:nonroot
-USER nonroot:nonroot
+USER 65532:65532
 WORKDIR /app
 COPY --from=builder /app /app
 ENTRYPOINT ["/nodejs/bin/node", %q]
@@ -829,7 +829,7 @@ WORKDIR /app
 COPY --from=builder /install /usr/local
 COPY . .
 RUN useradd -u 10001 appuser && chown -R appuser /app
-USER appuser
+USER 10001:10001
 %s
 `, builderStage, pyImage, cmdLine), nil
 

@@ -177,6 +177,82 @@ func TestAnalyzeRightsizing(t *testing.T) {
 	}
 }
 
+func TestAnalyzeRightsizingWithOptions_BaselineConsistentWithSmallLimits(t *testing.T) {
+	gov := NewGovernanceEngine()
+
+	t.Run("SmallLimitsNeverRecommendLargerMemoryWhileClaimingOverprovisioned", func(t *testing.T) {
+		spec := &config.AppSpec{
+			Name: "lean-api",
+			Runtime: config.RuntimeConfig{
+				Resources: config.ResourceConfig{
+					CPU:    config.ResourceLimit{Limit: "200m"},
+					Memory: config.ResourceLimit{Limit: "128Mi"},
+				},
+			},
+		}
+
+		res, err := gov.AnalyzeRightsizingWithOptions(context.Background(), spec, RightsizingOptions{
+			Namespace: "prod",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.DataSource != DataSourceBaseline {
+			t.Fatalf("expected DataSource %q, got %q", DataSourceBaseline, res.DataSource)
+		}
+
+		reqCPU, err := parseCPUMillicores(res.RequestedCPU)
+		if err != nil {
+			t.Fatalf("invalid requested CPU %q: %v", res.RequestedCPU, err)
+		}
+		recCPU, err := parseCPUMillicores(res.RecommendedCPU)
+		if err != nil {
+			t.Fatalf("invalid recommended CPU %q: %v", res.RecommendedCPU, err)
+		}
+		reqMem, err := parseMemoryMiB(res.RequestedMemory)
+		if err != nil {
+			t.Fatalf("invalid requested memory %q: %v", res.RequestedMemory, err)
+		}
+		recMem, err := parseMemoryMiB(res.RecommendedMem)
+		if err != nil {
+			t.Fatalf("invalid recommended memory %q: %v", res.RecommendedMem, err)
+		}
+
+		if recMem > reqMem {
+			t.Fatalf("recommended memory %s (%v MiB) must not exceed requested memory %s (%v MiB)", res.RecommendedMem, recMem, res.RequestedMemory, reqMem)
+		}
+		if recCPU > reqCPU {
+			t.Fatalf("recommended CPU %s (%v m) must not exceed requested CPU %s (%v m)", res.RecommendedCPU, recCPU, res.RequestedCPU, reqCPU)
+		}
+		if !res.Overprovisioned || res.MonthlySavings <= 0 {
+			t.Fatalf("expected Overprovisioned=true and positive MonthlySavings for 200m/128Mi vs 57m/110Mi, got %+v", res)
+		}
+	})
+
+	t.Run("MinimalLimitsBelowBaselineRecommendationAreNotOverprovisioned", func(t *testing.T) {
+		spec := &config.AppSpec{
+			Name: "tiny-worker",
+			Runtime: config.RuntimeConfig{
+				Resources: config.ResourceConfig{
+					CPU:    config.ResourceLimit{Limit: "50m"},
+					Memory: config.ResourceLimit{Limit: "64Mi"},
+				},
+			},
+		}
+
+		res, err := gov.AnalyzeRightsizingWithOptions(context.Background(), spec, RightsizingOptions{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Overprovisioned {
+			t.Fatalf("expected Overprovisioned=false when recommended (%s/%s) >= requested (%s/%s)", res.RecommendedCPU, res.RecommendedMem, res.RequestedCPU, res.RequestedMemory)
+		}
+		if res.MonthlySavings != 0 {
+			t.Fatalf("expected MonthlySavings=0 when not overprovisioned, got %.2f", res.MonthlySavings)
+		}
+	})
+}
+
 func TestAnalyzeRightsizingWithOptions_NilSpec(t *testing.T) {
 	gov := NewGovernanceEngine()
 	if _, err := gov.AnalyzeRightsizingWithOptions(context.Background(), nil, RightsizingOptions{}); err == nil {

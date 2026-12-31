@@ -103,8 +103,11 @@ func TestSynthesizeDockerfile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(df, "FROM golang:") || !strings.Contains(df, "distroless/static") || !strings.Contains(df, "USER nonroot:nonroot") {
+		if !strings.Contains(df, "FROM golang:") || !strings.Contains(df, "distroless/static") || !strings.Contains(df, "USER 65532:65532") {
 			t.Fatalf("unexpected Go synthesized Dockerfile:\n%s", df)
+		}
+		if strings.Contains(df, "USER nonroot") {
+			t.Fatalf("Go synthesized Dockerfile must use numeric USER for Kubernetes runAsNonRoot:\n%s", df)
 		}
 	})
 
@@ -113,8 +116,11 @@ func TestSynthesizeDockerfile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(df, "FROM node:") || !strings.Contains(df, "distroless/nodejs") || !strings.Contains(df, "USER nonroot:nonroot") {
+		if !strings.Contains(df, "FROM node:") || !strings.Contains(df, "distroless/nodejs") || !strings.Contains(df, "USER 65532:65532") {
 			t.Fatalf("unexpected NodeJS synthesized Dockerfile:\n%s", df)
+		}
+		if strings.Contains(df, "USER nonroot") {
+			t.Fatalf("NodeJS synthesized Dockerfile must use numeric USER for Kubernetes runAsNonRoot:\n%s", df)
 		}
 	})
 
@@ -123,8 +129,11 @@ func TestSynthesizeDockerfile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(df, "FROM python:") || !strings.Contains(df, "USER appuser") {
+		if !strings.Contains(df, "FROM python:") || !strings.Contains(df, "USER 10001:10001") {
 			t.Fatalf("unexpected Python synthesized Dockerfile:\n%s", df)
+		}
+		if strings.Contains(df, "USER appuser") {
+			t.Fatalf("Python synthesized Dockerfile must use numeric USER for Kubernetes runAsNonRoot:\n%s", df)
 		}
 	})
 
@@ -519,6 +528,7 @@ func TestSmartNodeDockerfileSynthesis(t *testing.T) {
 			"RUN npm run build",
 			"RUN npm prune --omit=dev || true",
 			"FROM gcr.io/distroless/nodejs20-debian12:nonroot",
+			"USER 65532:65532",
 			`ENTRYPOINT ["/nodejs/bin/node", "dist/server.js"]`,
 		} {
 			if !strings.Contains(df, want) {
@@ -591,6 +601,7 @@ dependencies = ["fastapi>=0.110", "uvicorn>=0.27"]
 			"COPY pyproject.toml ./",
 			"RUN mkdir -p /install && pip install --no-cache-dir --prefix=/install .",
 			"FROM python:3.12-slim",
+			"USER 10001:10001",
 			`CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]`,
 		} {
 			if !strings.Contains(df, want) {

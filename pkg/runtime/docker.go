@@ -361,6 +361,21 @@ func (d *DockerAdapter) Deploy(ctx context.Context, spec *config.AppSpec) (*Work
 
 	var networkName string
 	var extraEnv []config.EnvVar
+	var startedDeps []string
+	var createdNetwork bool
+
+	cleanupFailedDeploy := func(removeMain bool) {
+		cleanupCtx := context.WithoutCancel(ctx)
+		if removeMain {
+			_ = d.command(cleanupCtx, "docker", "rm", "-f", spec.Name).Run()
+		}
+		for i := len(startedDeps) - 1; i >= 0; i-- {
+			_ = d.command(cleanupCtx, "docker", "rm", "-f", startedDeps[i]).Run()
+		}
+		if createdNetwork && networkName != "" {
+			_ = d.command(cleanupCtx, "docker", "network", "rm", networkName).Run()
+		}
+	}
 
 	if len(spec.Dependencies.Services) > 0 {
 		resolved := make([]resolvedDependency, 0, len(spec.Dependencies.Services))
@@ -382,8 +397,12 @@ func (d *DockerAdapter) Deploy(ctx context.Context, spec *config.AppSpec) (*Work
 
 		networkName = DockerNetworkName(spec.Name)
 		netOut, err := d.command(ctx, "docker", "network", "create", networkName).CombinedOutput()
-		if err != nil && !strings.Contains(strings.ToLower(string(netOut)), "already exists") {
-			return nil, fmt.Errorf("failed to create docker network %s: %w: %s", networkName, err, strings.TrimSpace(string(netOut)))
+		if err != nil {
+			if !strings.Contains(strings.ToLower(string(netOut)), "already exists") {
+				return nil, fmt.Errorf("failed to create docker network %s: %w: %s", networkName, err, strings.TrimSpace(string(netOut)))
+			}
+		} else {
+			createdNetwork = true
 		}
 
 		for i, dep := range spec.Dependencies.Services {
@@ -393,8 +412,11 @@ func (d *DockerAdapter) Deploy(ctx context.Context, spec *config.AppSpec) (*Work
 			depArgs := buildDependencyRunArgs(spec.Name, networkName, dep, resolved[i].image, resolved[i].env)
 			depOut, err := d.command(ctx, "docker", depArgs...).CombinedOutput()
 			if err != nil {
+				_ = d.command(context.WithoutCancel(ctx), "docker", "rm", "-f", depContainer).Run()
+				cleanupFailedDeploy(false)
 				return nil, fmt.Errorf("failed to start dependency %s: %w: %s", dep.Name, err, strings.TrimSpace(string(depOut)))
 			}
+			startedDeps = append(startedDeps, depContainer)
 		}
 
 		extraEnv = buildDependencyEnvVars(resolved)
@@ -409,6 +431,7 @@ func (d *DockerAdapter) Deploy(ctx context.Context, spec *config.AppSpec) (*Work
 	cmd := d.command(ctx, "docker", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		cleanupFailedDeploy(true)
 		outStr := string(out)
 		if spec.Image == "" && (strings.Contains(outStr, "Unable to find image") || strings.Contains(outStr, "No such image")) {
 			return nil, fmt.Errorf("image '%s:latest' not found locally; run 'skipper build' first or set 'image:' in skipper.yaml (%w: %s)", spec.Name, err, strings.TrimSpace(outStr))
@@ -457,35 +480,63 @@ func (d *DockerAdapter) Status(ctx context.Context, workloadName string) (*Workl
 	}, nil
 }
 
+func isDockerNotFoundOutput(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such network")
+}
+
 func (d *DockerAdapter) Stop(ctx context.Context, workloadName string) error {
 	if err := validateSafeArg("workload name", workloadName); err != nil {
 		return err
 	}
-	cmd := d.command(ctx, "docker", "stop", workloadName)
-	if err := cmd.Run(); err != nil {
-		return err
+
+	var mainCleaned bool
+	var stopFatalErr error
+	stopOut, stopErr := d.command(ctx, "docker", "stop", workloadName).CombinedOutput()
+	if stopErr == nil {
+		mainCleaned = true
+		// Best-effort removal of stopped main container so single-service down matches Compose semantics
+		_ = d.command(ctx, "docker", "rm", "-f", workloadName).Run()
+	} else if !isDockerNotFoundOutput(string(stopOut)) {
+		stopFatalErr = fmt.Errorf("failed to stop container %s: %w (%s)", workloadName, stopErr, strings.TrimSpace(string(stopOut)))
 	}
 
-	// Best-effort removal of stopped main container so single-service down matches Compose semantics
-	_ = d.command(ctx, "docker", "rm", "-f", workloadName).Run()
-
-	// Best-effort cleanup of any dependency containers labeled with skipper.parent=<workloadName>
-	out, err := d.command(ctx, "docker", "ps", "-aq", "--filter", fmt.Sprintf("label=skipper.parent=%s", workloadName)).Output()
-	if err == nil {
+	// Always clean up any dependency containers labeled with skipper.parent=<workloadName>
+	var depsCleaned bool
+	var depsFatalErr error
+	psOut, psErr := d.command(ctx, "docker", "ps", "-aq", "--filter", fmt.Sprintf("label=skipper.parent=%s", workloadName)).CombinedOutput()
+	if psErr == nil {
 		var depIDs []string
-		for _, line := range strings.Split(string(out), "\n") {
+		for _, line := range strings.Split(string(psOut), "\n") {
 			if id := strings.TrimSpace(line); id != "" {
 				depIDs = append(depIDs, id)
 			}
 		}
 		if len(depIDs) > 0 {
 			rmArgs := append([]string{"rm", "-f"}, depIDs...)
-			_ = d.command(ctx, "docker", rmArgs...).Run()
+			if rmErr := d.command(ctx, "docker", rmArgs...).Run(); rmErr == nil {
+				depsCleaned = true
+			}
 		}
+	} else {
+		depsFatalErr = fmt.Errorf("failed to list dependency containers for %s: %w (%s)", workloadName, psErr, strings.TrimSpace(string(psOut)))
 	}
 
-	// Best-effort removal of the app's local dependency bridge network
-	_ = d.command(ctx, "docker", "network", "rm", DockerNetworkName(workloadName)).Run()
+	// Always clean up the app's local dependency bridge network
+	netErr := d.command(ctx, "docker", "network", "rm", DockerNetworkName(workloadName)).Run()
+	netCleaned := netErr == nil
+
+	if stopFatalErr != nil {
+		return stopFatalErr
+	}
+	if depsFatalErr != nil {
+		return depsFatalErr
+	}
+	if !mainCleaned && !depsCleaned && !netCleaned {
+		return fmt.Errorf("workload %q not found", workloadName)
+	}
 
 	return nil
 }
